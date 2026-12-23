@@ -22,7 +22,7 @@ const host = import.meta.env.DEV
   ? `http://${window.location.hostname}:5656`
   : '';
 
-const errorNotification = (message, error) => {
+const errorNotification = (message, error, { rethrow = true } = {}) => {
   const errorMessage = formatApiError(error);
 
   notifications.show({
@@ -32,7 +32,9 @@ const errorNotification = (message, error) => {
     color: 'red',
   });
 
-  throw error;
+  if (rethrow) {
+    throw error;
+  }
 };
 
 const hasChannelGroupChange = (update) =>
@@ -660,6 +662,14 @@ export default class API {
       errorNotification('Failed to update channel group', e);
       throw e;
     }
+  }
+
+  static async reorderChannelGroups(groupIds) {
+    await request(`${host}/api/channels/groups/reorder/`, {
+      method: 'POST',
+      body: { group_ids: groupIds },
+    });
+    await useChannelsStore.getState().fetchChannelGroups();
   }
 
   static async deleteChannelGroup(id) {
@@ -2028,6 +2038,13 @@ export default class API {
     }
   }
 
+  static async searchPrograms(params, { signal } = {}) {
+    // Throws on error so callers can ignore aborted requests vs real failures.
+    return request(`${host}/api/epg/programs/search/?${params.toString()}`, {
+      signal,
+    });
+  }
+
   static async addM3UProfile(accountId, values) {
     try {
       const response = await request(
@@ -2380,11 +2397,26 @@ export default class API {
     }
   }
 
-  static async importPlugin(file, overwrite = false, silent = false) {
+  static async reloadPlugin(key) {
+    try {
+      const response = await request(
+        `${host}/api/plugins/plugins/${key}/reload/`,
+        { method: 'POST' }
+      );
+      return response;
+    } catch (e) {
+      errorNotification('Failed to reload plugin', e);
+    }
+  }
+
+  static async importPlugin(file, overwrite = false, silent = false, acknowledgeCapabilities = []) {
     try {
       const form = new FormData();
       form.append('file', file);
       if (overwrite) form.append('overwrite', 'true');
+      for (const capability of acknowledgeCapabilities) {
+        form.append('acknowledge_capabilities', capability);
+      }
       const response = await request(`${host}/api/plugins/plugins/import/`, {
         method: 'POST',
         body: form,
@@ -2406,16 +2438,18 @@ export default class API {
     }
   }
 
-  static async deletePlugin(key) {
+  static async deletePlugin(key, dataAction) {
     try {
       const response = await request(
         `${host}/api/plugins/plugins/${key}/delete/`,
         {
           method: 'DELETE',
+          ...(dataAction && { body: { data_action: dataAction } }),
         }
       );
       return response;
     } catch (e) {
+      if (e?.body?.data_confirmation_required) return e.body;
       errorNotification('Failed to delete plugin', e);
     }
   }
@@ -2436,6 +2470,26 @@ export default class API {
     }
   }
 
+  static async uploadPluginField(key, fieldId, file) {
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      return await request(
+        `${host}/api/plugins/plugins/${key}/fields/${fieldId}/upload/`,
+        {
+          method: 'POST',
+          body: formData,
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to upload file', e);
+      throw e;
+    }
+  }
+
+  // Response is either {success, result} (synchronous) or
+  // {success, status: 'started', task_id} (async; see plugin_task_progress/
+  // plugin_task_complete in WebSocket.jsx).
   static async runPluginAction(key, action, params = {}) {
     try {
       const response = await request(
@@ -2447,17 +2501,31 @@ export default class API {
       );
       return response;
     } catch (e) {
-      errorNotification('Failed to run plugin action', e);
+      return e?.body && typeof e.body === 'object'
+        ? e.body
+        : { success: false, error: e?.message || 'Failed to run plugin action' };
     }
   }
 
-  static async setPluginEnabled(key, enabled) {
+  // Bounded, best-effort history of past async task runs for this plugin
+  // (see apps/plugins/task_history.py), used to rehydrate the Tasks panel
+  // on page load / in a second tab, not just tasks started in this session.
+  static async getPluginTaskHistory(key) {
+    try {
+      const response = await request(`${host}/api/plugins/plugins/${key}/tasks/`);
+      return response?.tasks || [];
+    } catch {
+      return [];
+    }
+  }
+
+  static async setPluginEnabled(key, enabled, acknowledge_capabilities = []) {
     try {
       const response = await request(
         `${host}/api/plugins/plugins/${key}/enabled/`,
         {
           method: 'POST',
-          body: { enabled },
+          body: { enabled, acknowledge_capabilities },
         }
       );
       return response;
@@ -2530,6 +2598,22 @@ export default class API {
     }
   }
 
+  static async getPluginManifestMessages() {
+    try {
+      const response = await request(`${host}/api/plugins/repos/messages/`);
+      return response.messages || [];
+    } catch (e) {
+      errorNotification('Failed to retrieve plugin messages', e);
+      return [];
+    }
+  }
+
+  static async dismissPluginManifestMessage(messageId) {
+    return request(`${host}/api/plugins/repos/messages/${messageId}/dismiss/`, {
+      method: 'POST',
+    });
+  }
+
   static async getPluginDetailManifest(repoId, manifestUrl) {
     try {
       const response = await request(
@@ -2574,8 +2658,10 @@ export default class API {
         body: data,
       });
     } catch (e) {
+      if (e.status === 409 && e.body?.error_code === 'capability_confirmation_required') {
+        return e.body;
+      }
       errorNotification('Failed to install plugin', e);
-      return null;
     }
   }
 
@@ -3569,14 +3655,21 @@ export default class API {
     }
   }
 
-  static async getChannel(id) {
+  static async getChannel(
+    id,
+    { includeStreams = true, softFail = false } = {}
+  ) {
+    // Full stream objects are only needed by callers that read them.
+    // Stream id lists still come from the retrieve prefetch, so skipping
+    // include_streams only shrinks the JSON, not the queryset.
+    // softFail shows the error and returns null. The default still throws.
+    const query = includeStreams ? '?include_streams=true' : '';
     try {
-      const response = await request(
-        `${host}/api/channels/channels/${id}/?include_streams=true`
-      );
-      return response;
+      return await request(`${host}/api/channels/channels/${id}/${query}`);
     } catch (e) {
-      errorNotification('Failed to fetch channel details', e);
+      errorNotification('Failed to fetch channel details', e, {
+        rethrow: !softFail,
+      });
       return null;
     }
   }

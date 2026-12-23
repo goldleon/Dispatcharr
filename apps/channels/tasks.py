@@ -20,6 +20,7 @@ from celery import shared_task
 from celery.signals import worker_shutting_down
 from django.utils.text import slugify
 
+from apps.channels.dvr_remux import remux_hls_to_mkv
 from apps.channels.epg_matching import (
     apply_matched_epg_to_channels,
     build_epg_matching_catalog,
@@ -31,14 +32,25 @@ from apps.channels.epg_matching import (
 from apps.channels.models import Channel
 from apps.epg.models import EPGData
 from core.models import CoreSettings
-from core.utils import acquire_task_lock, release_task_lock
+from core.utils import (
+    ACCEPT_IMAGE,
+    ACCEPT_JSON,
+    acquire_task_lock,
+    dispatcharr_http_headers,
+    release_task_lock,
+)
 
-from django.db import InterfaceError, OperationalError, close_old_connections
+from django.db import (
+    DataError,
+    InterfaceError,
+    OperationalError,
+    close_old_connections,
+    transaction,
+)
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 import tempfile
 from urllib.parse import quote
-from core.utils import build_upstream_headers
 
 logger = logging.getLogger(__name__)
 
@@ -62,11 +74,13 @@ _url_validation_cache = {}
 _URL_CACHE_TTL = 300  # seconds
 
 
-def _validate_url(url, timeout=4):
-    """Validate that an HTTP(S) URL is reachable via HEAD request.
-    Returns True for non-HTTP URLs (skip validation) or 2xx/3xx responses.
-    Results are cached per-worker for 5 minutes to avoid redundant requests
-    when multiple recordings reference the same dead URL.
+def _validate_image_url(url, timeout=4):
+    """Probe whether a poster/icon HTTP(S) URL is reachable.
+
+    Sends image Accept and the Dispatcharr User-Agent so CDNs/WAFs see a
+    real client. Returns True for non-HTTP URLs (skip validation) or
+    2xx/3xx responses. Results are cached per-worker for 5 minutes to
+    avoid redundant requests when multiple recordings share a dead URL.
     """
     if not url or not isinstance(url, str):
         return False
@@ -79,20 +93,28 @@ def _validate_url(url, timeout=4):
         return cached[0]
 
     try:
-        # Build headers for fingerprinting/IP privacy
-        headers = build_upstream_headers()
-        
-        resp = requests.head(url, timeout=timeout, allow_redirects=True, headers=headers)
-        if resp.status_code == 405:
-            # Server doesn't support HEAD; fall back to ranged GET
-            # Range header is added TO the prepared headers
-            headers["Range"] = "bytes=0-0"
-            resp = requests.get(
-                url, timeout=timeout, allow_redirects=True,
-                headers=headers, stream=True,
-            )
-            resp.close()
-        result = resp.status_code < 400
+        from core.http_security import get_with_validated_redirects
+
+        headers = dispatcharr_http_headers(content_type=None, accept=ACCEPT_IMAGE)
+        with get_with_validated_redirects(
+            url,
+            timeout=timeout,
+            method="HEAD",
+            allow_private=True,
+            headers=headers,
+        ) as resp:
+            status_code = resp.status_code
+        if status_code == 405:
+            get_headers = {**headers, "Range": "bytes=0-0"}
+            with get_with_validated_redirects(
+                url,
+                timeout=timeout,
+                headers=get_headers,
+                stream=True,
+                allow_private=True,
+            ) as resp:
+                status_code = resp.status_code
+        result = status_code < 400
     except Exception:
         result = False
 
@@ -530,6 +552,7 @@ def _evaluate_series_rules_locked(tvg_id, result):
         with_effective_values,
     )
     from apps.epg.models import ProgramData
+    from apps.epg.query_utils import parse_text_query
 
     rules = CoreSettings.get_dvr_series_rules()
     if not isinstance(rules, list) or not rules:
@@ -671,8 +694,6 @@ def _evaluate_series_rules_locked(tvg_id, result):
                 start_time__lte=horizon,
             )
 
-        from apps.epg.query_utils import parse_text_query
-
         if series_title:
             if title_mode == "exact":
                 programs_qs = programs_qs.filter(title__iexact=series_title)
@@ -690,7 +711,25 @@ def _evaluate_series_rules_locked(tvg_id, result):
                 parse_text_query("description", description, use_regex=use_regex, whole_words=whole_words)
             )
 
-        programs = list(programs_qs.distinct().order_by("start_time"))
+        # A bad regex (or any other DataError) must not abort the whole
+        # evaluation run. Use a savepoint so later rules still evaluate.
+        try:
+            with transaction.atomic():
+                programs = list(programs_qs.distinct().order_by("start_time"))
+        except DataError as exc:
+            logger.warning(
+                "Series rule skipped (invalid query): tvg_id=%s title=%s error=%s",
+                rv_tvg,
+                series_title,
+                exc,
+            )
+            result["details"].append({
+                "tvg_id": rv_tvg,
+                "title": series_title,
+                "status": "invalid_query",
+                "error": str(exc),
+            })
+            continue
         # Current EPG listings for this rule, used so the identity-less time
         # window can tell "this recording's original slot is still listed"
         # (a nearby programme is a different airing) from "the slot is gone"
@@ -1217,10 +1256,9 @@ def _normalize_original_air_date(value):
         # (e.g. "2026-06-24 00:00:00").
         date_value = raw_value[:10]
         date_format = "%Y-%m-%d"
-    elif re.fullmatch(r"\d{8}", raw_value):
-        date_value = raw_value
-        date_format = "%Y%m%d"
-    elif re.fullmatch(r"\d{14}(?:\s+[+-]\d{4})?", raw_value):
+    elif re.fullmatch(r"\d{8}(?:\d{2}){0,3}(?:\s+[+-]\d{4})?", raw_value):
+        # XMLTV compact form: YYYYMMDD optionally followed by hh, mm and ss,
+        # then an optional UTC offset. Only the calendar date is used.
         date_value = raw_value[:8]
         date_format = "%Y%m%d"
 
@@ -1475,6 +1513,23 @@ def _build_output_paths(channel, program, start_time, end_time, recording_id):
     # Avoid overwriting an existing MKV from a different recording.  The HLS
     # working directory is keyed by recording id, so it cannot collide and is
     # not part of this check.
+    #
+    # The MKV only appears on disk after the post-recording remux, so a
+    # recording that is still in progress (e.g. part 1 of a two-part episode
+    # airing back to back with part 2) does not occupy its path yet.  Paths
+    # already claimed by other recordings in the database count as taken too.
+    from apps.channels.models import Recording
+
+    try:
+        claimed_paths = set(
+            Recording.objects
+            .exclude(id=recording_id)
+            .filter(custom_properties__file_path__startswith=os.path.splitext(final_path)[0])
+            .values_list('custom_properties__file_path', flat=True)
+        )
+    except Exception:
+        claimed_paths = set()
+
     base, ext = os.path.splitext(final_path)
     counter = 1
     while True:
@@ -1482,7 +1537,7 @@ def _build_output_paths(channel, program, start_time, end_time, recording_id):
             mkv_occupied = os.stat(final_path).st_size > 0
         except OSError:
             mkv_occupied = False
-        if not mkv_occupied:
+        if not mkv_occupied and final_path not in claimed_paths:
             break
         counter += 1
         final_path = f"{base}_{counter}{ext}"
@@ -1644,8 +1699,26 @@ def _dvr_build_ffmpeg_cmd(
     ]
 
 
-# Shared ceiling for HLS finalize
-_DVR_HLS_REMUX_TIMEOUT_SECONDS = 30 * 60
+def _dvr_log_remux_success(log_label, output_path, outcome):
+    """Log one finalize success line, naming copy, section repair, or MP4.
+
+    ``outcome`` is ``(success, via_mp4)``. ``repaired`` is set when the MKV
+    was rebuilt per section. A plain tuple (tests, older callers) is a copy.
+    """
+    _success, via_mp4 = outcome
+    repaired = bool(getattr(outcome, "repaired", False))
+    name = os.path.basename(output_path) or output_path
+    try:
+        detail = f"{name} ({os.path.getsize(output_path):,} bytes)"
+    except OSError:
+        detail = name
+    if via_mp4:
+        kind = "HLS\u2192MP4\u2192MKV fallback"
+    elif repaired:
+        kind = "HLS\u2192MKV section repair"
+    else:
+        kind = "HLS\u2192MKV"
+    logger.info(f"{log_label}: {kind} remux succeeded \u2014 {detail}")
 
 
 def _dvr_recording_end_payload(
@@ -1767,204 +1840,6 @@ def _dvr_emit_recording_end(
         )
     except Exception as e:
         logger.error(f"Could not log recording end event: {e}")
-
-
-def _dvr_build_hls_playlist_remux_cmd(m3u8_path, output_path, extra_args=None):
-    """Build an FFmpeg remux command that reads an HLS playlist as a single input."""
-    cmd = [
-        "ffmpeg", "-y",
-        "-fflags", "+genpts+discardcorrupt",
-        "-err_detect", "ignore_err",
-        "-i", m3u8_path,
-        "-map", "0:v?",
-        "-map", "0:a?",
-        "-c", "copy",
-        "-avoid_negative_ts", "make_zero",
-    ]
-    if extra_args:
-        cmd.extend(extra_args)
-    cmd.append(output_path)
-    return cmd
-
-
-def _dvr_ensure_hls_endlist(m3u8_path):
-    """Append ``#EXT-X-ENDLIST`` if missing so ffmpeg treats the playlist as VOD.
-
-    Capture uses ``omit_endlist`` so clients can watch live. A clean SIGINT
-    usually writes the tag; a crash or kill often does not. Without it the
-    HLS demuxer waits for new segments and remux never finishes.
-    """
-    try:
-        with open(m3u8_path) as _f:
-            text = _f.read()
-        if "#EXT-X-ENDLIST" in text:
-            return True
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += "#EXT-X-ENDLIST\n"
-        _tmp = f"{m3u8_path}.endlist.tmp"
-        with open(_tmp, "w") as _f:
-            _f.write(text)
-        os.replace(_tmp, m3u8_path)
-        return True
-    except Exception as _ee:
-        logger.warning(f"DVR: failed to ensure EXT-X-ENDLIST on {m3u8_path}: {_ee}")
-        try:
-            os.remove(f"{m3u8_path}.endlist.tmp")
-        except OSError:
-            pass
-        return False
-
-
-def _dvr_remove_empty_or_partial_output(path):
-    """Remove a remux output file if present so a later attempt can rewrite it."""
-    try:
-        if path and os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
-def _dvr_output_nonempty(path):
-    return bool(path) and os.path.exists(path) and os.path.getsize(path) > 0
-
-
-def _dvr_run_ffmpeg_with_budget(cmd, log_label, step_label, deadline):
-    """Run ffmpeg under a shared remux deadline. Returns a CompletedProcess or None."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        logger.error(
-            f"{log_label}: {step_label} skipped, remux budget exhausted "
-            f"({_DVR_HLS_REMUX_TIMEOUT_SECONDS}s)"
-        )
-        return None
-    try:
-        return subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=remaining,
-        )
-    except subprocess.TimeoutExpired:
-        logger.error(
-            f"{log_label}: {step_label} timed out after "
-            f"{_DVR_HLS_REMUX_TIMEOUT_SECONDS}s remux budget"
-        )
-        return None
-
-
-def _dvr_remux_hls_to_mkv(m3u8_path, output_path, log_label, recording_id):
-    """Remux ``index.m3u8`` to MKV. Tries direct remux, then MP4 intermediate.
-
-    Returns ``(success, via_mp4_fallback)``.
-    """
-    if not m3u8_path or not os.path.exists(m3u8_path):
-        logger.warning(f"{log_label}: no HLS playlist to remux")
-        return False, False
-    if not _dvr_ensure_hls_endlist(m3u8_path):
-        logger.error(
-            f"{log_label}: playlist is missing EXT-X-ENDLIST and could not be updated"
-        )
-        return False, False
-
-    out_dir = os.path.dirname(output_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-
-    deadline = time.monotonic() + _DVR_HLS_REMUX_TIMEOUT_SECONDS
-
-    playlist_result = _dvr_run_ffmpeg_with_budget(
-        _dvr_build_hls_playlist_remux_cmd(m3u8_path, output_path),
-        log_label,
-        "HLS\u2192MKV playlist remux",
-        deadline,
-    )
-    if (
-        playlist_result is not None
-        and playlist_result.returncode == 0
-        and _dvr_output_nonempty(output_path)
-    ):
-        return True, False
-
-    _rc = getattr(playlist_result, "returncode", "timeout")
-    _stderr = (getattr(playlist_result, "stderr", None) or "")[:300]
-    logger.warning(
-        f"{log_label}: HLS\u2192MKV playlist remux failed "
-        f"(rc={_rc}); attempting MP4-intermediate "
-        f"fallback. stderr: {_stderr}"
-    )
-    _dvr_remove_empty_or_partial_output(output_path)
-
-    hls_dir = os.path.dirname(m3u8_path)
-    intermediate_mp4 = os.path.join(
-        hls_dir, f".dvr_{recording_id}_intermediate.mp4"
-    )
-    try:
-        if os.path.exists(intermediate_mp4):
-            os.remove(intermediate_mp4)
-    except OSError:
-        pass
-
-    try:
-        mp4_result = _dvr_run_ffmpeg_with_budget(
-            _dvr_build_hls_playlist_remux_cmd(
-                m3u8_path,
-                intermediate_mp4,
-                extra_args=["-bsf:a", "aac_adtstoasc"],
-            ),
-            log_label,
-            "HLS\u2192MP4 remux fallback",
-            deadline,
-        )
-        if not (
-            mp4_result is not None
-            and mp4_result.returncode == 0
-            and _dvr_output_nonempty(intermediate_mp4)
-        ):
-            _rc = getattr(mp4_result, "returncode", "timeout")
-            _stderr = (getattr(mp4_result, "stderr", None) or "")[:300]
-            logger.error(
-                f"{log_label}: HLS\u2192MP4 remux fallback failed "
-                f"(rc={_rc}). stderr: {_stderr}"
-            )
-            return False, False
-
-        mkv_result = _dvr_run_ffmpeg_with_budget(
-            [
-                "ffmpeg", "-y",
-                "-err_detect", "ignore_err",
-                "-i", intermediate_mp4,
-                "-map", "0:v?",
-                "-map", "0:a?",
-                "-c", "copy",
-                output_path,
-            ],
-            log_label,
-            "MP4\u2192MKV remux step",
-            deadline,
-        )
-        if (
-            mkv_result is not None
-            and mkv_result.returncode == 0
-            and _dvr_output_nonempty(output_path)
-        ):
-            return True, True
-
-        _rc = getattr(mkv_result, "returncode", "timeout")
-        _stderr = (getattr(mkv_result, "stderr", None) or "")[:300]
-        logger.error(
-            f"{log_label}: MP4\u2192MKV remux step failed "
-            f"(rc={_rc}). stderr: {_stderr}"
-        )
-        _dvr_remove_empty_or_partial_output(output_path)
-        return False, False
-    finally:
-        try:
-            if os.path.exists(intermediate_mp4):
-                os.remove(intermediate_mp4)
-        except OSError:
-            pass
 
 
 def _dvr_drain_ffmpeg_stderr(proc, rec_id, tail):
@@ -2886,22 +2761,12 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
 
     if hls_m3u8 and os.path.exists(hls_m3u8):
         try:
-            remux_success, _via_mp4 = _dvr_remux_hls_to_mkv(
+            _remux = remux_hls_to_mkv(
                 hls_m3u8, final_path, _log_label, recording_id
             )
+            remux_success = bool(_remux[0])
             if remux_success:
-                if _via_mp4:
-                    logger.info(
-                        f"{_log_label}: HLS\u2192MP4\u2192MKV fallback remux succeeded "
-                        f"\u2014 {os.path.basename(final_path)} "
-                        f"({os.path.getsize(final_path):,} bytes)"
-                    )
-                else:
-                    logger.info(
-                        f"{_log_label}: HLS\u2192MKV playlist remux succeeded "
-                        f"\u2014 {os.path.basename(final_path)} "
-                        f"({os.path.getsize(final_path):,} bytes)"
-                    )
+                _dvr_log_remux_success(_log_label, final_path, _remux)
                 # Update DB so *new* client requests go to /file/ (the final MKV)
                 # rather than the soon-to-be-removed /hls/ endpoint.  Important:
                 # we do NOT clear _hls_dir here, active viewers still in the
@@ -3283,9 +3148,10 @@ def recover_recordings_on_startup():
                             f"{_log_label} expired during downtime, remuxing HLS \u2192 MKV"
                         )
                         try:
-                            _ok, _via_mp4 = _dvr_remux_hls_to_mkv(
+                            _remux = remux_hls_to_mkv(
                                 _m3u8, mkv_path, _log_label, rec.id
                             )
+                            _ok = bool(_remux[0])
                             cp["status"] = "interrupted"
                             cp["interrupted_reason"] = "server_restarted_after_end"
                             cp["remux_success"] = _ok
@@ -3299,10 +3165,7 @@ def recover_recordings_on_startup():
                                     f"/api/channels/recordings/{rec.id}/file/"
                                 )
                                 cp["output_file_url"] = cp["file_url"]
-                                _how = "MP4 fallback" if _via_mp4 else "playlist"
-                                logger.info(
-                                    f"{_log_label}: HLS\u2192MKV remux succeeded ({_how})"
-                                )
+                                _dvr_log_remux_success(_log_label, mkv_path, _remux)
                             else:
                                 logger.warning(
                                     f"{_log_label}: remux failed, keeping HLS dir"
@@ -3719,11 +3582,11 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
             if epg_program and epg_program.custom_properties:
                 epg_props = epg_program.custom_properties or {}
                 poster_url = _pick_best_image_from_epg_props(epg_props)
-                if poster_url and not _validate_url(poster_url):
+                if poster_url and not _validate_image_url(poster_url):
                     poster_url = None
                 if not poster_url:
                     icon = epg_props.get("icon")
-                    if isinstance(icon, str) and icon and _validate_url(icon):
+                    if isinstance(icon, str) and icon and _validate_image_url(icon):
                         poster_url = icon
     except Exception:
         pass
@@ -3761,11 +3624,15 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
                     year = str(d)[:4]
                 imdb_id = epg_props.get('imdb.com_id')
 
+            artwork_headers = dispatcharr_http_headers(
+                content_type=None, accept=ACCEPT_JSON,
+            )
+
             # TMDB: by IMDb ID
             if not poster_url and tmdb_key and imdb_id:
                 try:
                     url = f"https://api.themoviedb.org/3/find/{quote(imdb_id)}?api_key={tmdb_key}&external_source=imdb_id"
-                    resp = requests.get(url, timeout=5)
+                    resp = requests.get(url, headers=artwork_headers, timeout=5)
                     if resp.ok:
                         data = resp.json() or {}
                         picks = []
@@ -3784,7 +3651,7 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
                     q = quote(title)
                     extra = f"&year={year}" if year else ""
                     url = f"https://api.themoviedb.org/3/search/multi?api_key={tmdb_key}&query={q}{extra}"
-                    resp = requests.get(url, timeout=5)
+                    resp = requests.get(url, headers=artwork_headers, timeout=5)
                     if resp.ok:
                         data = resp.json() or {}
                         results = data.get('results') or []
@@ -3807,7 +3674,7 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
                     else:
                         url = None
                     if url:
-                        resp = requests.get(url, timeout=5)
+                        resp = requests.get(url, headers=artwork_headers, timeout=5)
                         if resp.ok:
                             data = resp.json() or {}
                             p = data.get('Poster')
@@ -3822,10 +3689,13 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
     if not poster_url and not poster_logo_id and _title and not _title_is_channel_name:
         try:
             title = _title
+            artwork_headers = dispatcharr_http_headers(
+                content_type=None, accept=ACCEPT_JSON,
+            )
             # TVMaze
             try:
                 url = f"https://api.tvmaze.com/singlesearch/shows?q={quote(title)}"
-                resp = requests.get(url, timeout=5)
+                resp = requests.get(url, headers=artwork_headers, timeout=5)
                 if resp.ok:
                     data = resp.json() or {}
                     img = (data.get('image') or {})
@@ -3839,7 +3709,7 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
                 try:
                     for media in ('movie', 'tvShow'):
                         url = f"https://itunes.apple.com/search?term={quote(title)}&media={media}&limit=1"
-                        resp = requests.get(url, timeout=5)
+                        resp = requests.get(url, headers=artwork_headers, timeout=5)
                         if resp.ok:
                             data = resp.json() or {}
                             results = data.get('results') or []
@@ -3859,10 +3729,10 @@ def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
             val = program.get(key)
             if isinstance(val, dict):
                 candidate = val.get("url")
-                if candidate and _validate_url(candidate):
+                if candidate and _validate_image_url(candidate):
                     poster_url = candidate
                     break
-            elif isinstance(val, str) and val and _validate_url(val):
+            elif isinstance(val, str) and val and _validate_image_url(val):
                 poster_url = val
                 break
 

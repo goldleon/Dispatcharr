@@ -32,7 +32,7 @@ import {
 import API from '../api';
 import { REFRESH_INTERVAL_OPTIONS } from '../constants';
 import useBrowserStorage from '../hooks/useBrowserStorage';
-import { format } from '../utils/dateTimeUtils.js';
+import { format, useDateTimeFormat } from '../utils/dateTimeUtils.js';
 
 const getEventIcon = (eventType) => {
   switch (eventType) {
@@ -131,9 +131,33 @@ const getSystemEvents = (eventsLimit, offset) => {
   return API.getSystemEvents(eventsLimit, offset);
 };
 
+const DETAIL_KEY_LABELS = {
+  speed: 'Speed',
+  empty_for: 'Empty for',
+  since_last_buffering: 'Since last buffering',
+};
+
+const formatDetailKey = (key) => DETAIL_KEY_LABELS[key] || key;
+
+const formatDetailValue = (key, value) => {
+  if (value === null || value === undefined) return '';
+  if (key === 'speed') {
+    const n = Number(value);
+    return Number.isFinite(n) ? `${n.toFixed(3)}x` : String(value);
+  }
+  if (key === 'empty_for') {
+    const n = Number(value);
+    return Number.isFinite(n) ? `${n.toFixed(2)} s` : String(value);
+  }
+  if (key === 'since_last_buffering') {
+    const n = Number(value);
+    return Number.isFinite(n) ? `${n.toFixed(1)} s` : String(value);
+  }
+  return String(value);
+};
+
 const Event = ({ event }) => {
-  const [dateFormatSetting] = useBrowserStorage('date-format', 'mdy');
-  const dateFormat = dateFormatSetting === 'mdy' ? 'MM/DD' : 'DD/MM';
+  const { shortDateFormat } = useDateTimeFormat();
 
   return (
     <Box
@@ -164,14 +188,17 @@ const Event = ({ event }) => {
               <Text size="xs" c="dimmed">
                 {Object.entries(event.details)
                   .filter(([key]) => !['stream_url', 'new_url'].includes(key))
-                  .map(([key, value]) => `${key}: ${value}`)
+                  .map(
+                    ([key, value]) =>
+                      `${formatDetailKey(key)}: ${formatDetailValue(key, value)}`
+                  )
                   .join(', ')}
               </Text>
             )}
           </Stack>
         </Group>
         <Text size="xs" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
-          {format(event.timestamp, `${dateFormat} HH:mm:ss`)}
+          {format(event.timestamp, `${shortDateFormat} HH:mm:ss`)}
         </Text>
       </Group>
     </Box>

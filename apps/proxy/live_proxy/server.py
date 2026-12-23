@@ -15,7 +15,8 @@ import os
 import json
 import gevent
 from apps.proxy.config import TSConfig as Config
-from core.utils import RedisClient, log_system_event
+from core.utils import RedisClient, is_uuid
+from .utils import log_system_event
 from django.db import close_old_connections
 from redis.exceptions import ConnectionError, TimeoutError
 from .input.manager import StreamManager
@@ -858,7 +859,8 @@ class ProxyServer:
             logger.info(f"Created StreamManager for channel {channel_id} with stream ID {channel_stream_id}")
             self.stream_managers[channel_id] = stream_manager
 
-            # Log channel start event (names already resolved without ORM)
+            # Log channel start event (names already resolved without ORM). This only
+            # queues the event; the stream thread below must not wait on the database.
             try:
 
                 log_system_event(
@@ -885,7 +887,11 @@ class ProxyServer:
             if self.am_i_owner(channel_id):
                 self.update_channel_state(channel_id, ChannelState.CONNECTING, {
                     "init_time": str(time.time()),
-                    "owner": self.worker_id
+                    "owner": self.worker_id,
+                    # Frozen at manager construction so non-owner workers match.
+                    ChannelMetadataField.ADVANCED_STREAM_ANALYSIS: (
+                        "1" if stream_manager.advanced_stream_analysis else "0"
+                    ),
                 })
 
                 # Set connection attempt start time
@@ -910,8 +916,8 @@ class ProxyServer:
             self._cleanup_failed_init(channel_id, f"Initialization failed: {e}")
             return False
         finally:
-            # StreamManager.__init__ and channel_start logging check out ORM on this
-            # greenlet; return the slot on every exit (success, early return, error).
+            # StreamManager.__init__ checks out ORM on this greenlet; return the slot
+            # on every exit (success, early return, error).
             close_old_connections()
 
     def check_if_channel_exists(self, channel_id):
@@ -1387,8 +1393,20 @@ class ProxyServer:
         Only the TS-owning worker starts the manager; non-owners read the shared buffer.
         Returns True if a manager is active (locally or on another worker).
         """
-        if channel_id in self.output_managers and fmt in self.output_managers[channel_id]:
-            return True
+        existing = self.output_managers.get(channel_id, {}).get(fmt)
+        if existing is not None:
+            # fMP4 owns a subprocess, but it is spawned only once a chunk's
+            # PMT chooses the command. output_process_healthy treats that
+            # wait as alive. A remux that stopped, or whose process has
+            # exited, would keep clients on a silent output until the channel
+            # restarted. HLS has no such method and is left alone.
+            healthy = getattr(existing, "output_process_healthy", None)
+            if healthy is None or healthy():
+                return True
+            logger.warning(
+                f"[output:{fmt}] Channel {channel_id}: remux is not running, restarting"
+            )
+            self.stop_output_format(channel_id, fmt)
 
         if not self.redis_client:
             return False
@@ -1683,15 +1701,12 @@ class ProxyServer:
             'total_bytes': total_bytes,
         }
 
-    def _spawn_channel_stop_event(self, stop_event_data):
-        """Log channel_stop without blocking teardown (DB/connect dispatch can hang)."""
+    def _log_channel_stop_event(self, stop_event_data):
+        """Record channel_stop. log_system_event queues, so teardown never waits on the DB."""
         if not stop_event_data:
             return
 
-        def _log_stop():
-            log_system_event('channel_stop', **stop_event_data)
-
-        gevent.spawn(_log_stop)
+        log_system_event('channel_stop', **stop_event_data)
 
     def _get_stream_thread(self, channel_id):
         thread_name = f"stream-{channel_id}"
@@ -1936,7 +1951,7 @@ class ProxyServer:
                 self.release_ownership(channel_id)
 
             self._stop_local_stream_activity(channel_id)
-            self._spawn_channel_stop_event(stop_event_data)
+            self._log_channel_stop_event(stop_event_data)
 
             return True
         except Exception as e:
@@ -2480,8 +2495,6 @@ class ProxyServer:
         if not self.redis_client:
             return False
 
-        from uuid import UUID
-
         from apps.channels.models import Stream
 
         from .slot_release import claim_and_release_profile_slot
@@ -2519,14 +2532,7 @@ class ProxyServer:
             except (TypeError, ValueError):
                 stream_id = None
 
-        is_channel_uuid = False
-        try:
-            UUID(str(channel_id))
-            is_channel_uuid = True
-        except (ValueError, TypeError):
-            pass
-
-        if is_channel_uuid:
+        if is_uuid(channel_id):
             # Channel workers own bare stream_profile / channel_stream keys.
             if meta_channel_id:
                 self.redis_client.delete(f"channel_stream:{meta_channel_id}")

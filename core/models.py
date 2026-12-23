@@ -91,7 +91,10 @@ class StreamProfile(models.Model):
         blank=True,
     )
     parameters = models.TextField(
-        help_text="Command-line parameters. Use {userAgent}, {streamUrl}, and {channelId} as placeholders.",
+        help_text=(
+            "Command-line parameters. Use {userAgent}, {streamUrl}, "
+            "{channelId}, {channelName}, and {tvgId} as placeholders."
+        ),
         blank=True,
     )
     locked = models.BooleanField(
@@ -160,7 +163,14 @@ class StreamProfile(models.Model):
             return True
         return False
 
-    def build_command(self, stream_url, user_agent, channel_id=None):
+    def build_command(
+        self,
+        stream_url,
+        user_agent,
+        channel_id=None,
+        channel_name=None,
+        tvg_id=None,
+    ):
         if self.is_proxy():
             return []
 
@@ -186,6 +196,8 @@ class StreamProfile(models.Model):
             "{streamUrl}": stream_url,
             "{userAgent}": user_agent,
             "{channelId}": str(channel_id) if channel_id else "",
+            "{channelName}": channel_name if channel_name else "",
+            "{tvgId}": tvg_id if tvg_id else "",
         }
 
         # Split the command and iterate through each part to apply replacements
@@ -301,6 +313,8 @@ def scrub_output_profile_id(profile_id):
 
 # Setting group keys
 STREAM_SETTINGS_KEY = "stream_settings"
+# Upper bound for an explicit HDHR TunerCount setting.
+HDHR_TUNER_COUNT_MAX = 99
 DVR_SETTINGS_KEY = "dvr_settings"
 BACKUP_SETTINGS_KEY = "backup_settings"
 PROXY_SETTINGS_KEY = "proxy_settings"
@@ -563,6 +577,8 @@ class CoreSettings(models.Model):
             "m3u_hash_key": "",
             "default_output_format": "mpegts",
             "hdhr_output_profile_id": None,
+            "hdhr_output_format": "mpegts",
+            "hdhr_tuner_count": 0,
         })
 
     @classmethod
@@ -867,14 +883,19 @@ class CoreSettings(models.Model):
         return cls._get_group(PROXY_SETTINGS_KEY, {
             "buffering_timeout": 15,
             "buffering_speed": 1.0,
+            "advanced_stream_analysis": True,
             "redis_chunk_ttl": 60,
             "channel_shutdown_delay": 0,
             "channel_init_grace_period": 60,
             "channel_client_wait_period": 5,
-            "new_client_behind_seconds": 5,
+            "new_client_behind_seconds": 6,
+            "init_min_buffer_seconds": 2,
+            "init_buffer_max_wait_seconds": 3,
             "stream_startup_timeout": 8,
             "connection_timeout": 10,
             "validate_redirect_urls": True,
+            "max_retries": 3,
+            "stream_retry_timeout": 3,
         })
 
     @classmethod
@@ -905,6 +926,7 @@ class CoreSettings(models.Model):
             "log_max_mb": DEFAULT_LOG_MB,
             "log_keep": DEFAULT_LOG_KEEP,
             "log_persist": True,
+            "log_redact": True,
         })
 
     @classmethod
@@ -930,6 +952,33 @@ class CoreSettings(models.Model):
             return int(raw) if raw is not None else None
         except (ValueError, TypeError):
             return None
+
+    @classmethod
+    def get_hdhr_tuner_count(cls):
+        """Tuner count reported to HDHR clients, or 0 for automatic.
+
+        Missing, invalid, or non-positive values mean automatic. Positive values
+        are clamped to ``HDHR_TUNER_COUNT_MAX``.
+        """
+        raw = cls.get_stream_settings().get("hdhr_tuner_count")
+        # bool is an int subclass, so int(True) is 1. Treat it as unset.
+        if raw is None or isinstance(raw, bool):
+            return 0
+        return clamp_int(raw, 0, 0, HDHR_TUNER_COUNT_MAX)
+
+    @classmethod
+    def get_hdhr_output_format(cls):
+        """HDHR output format, or None to inherit Default Output Format.
+
+        Missing, null, or invalid values default to mpegts. The explicit
+        sentinel ``system`` inherits the system Default Output Format.
+        """
+        raw = cls.get_stream_settings().get("hdhr_output_format")
+        if raw == "system":
+            return None
+        if raw in ("mpegts", "fmp4", "hls"):
+            return raw
+        return "mpegts"
 
     @classmethod
     def get_dvr_output_profile_id(cls):
@@ -989,7 +1038,7 @@ class SystemEvent(models.Model):
     details = models.JSONField(default=dict, blank=True)
 
     class Meta:
-        ordering = ['-timestamp']
+        ordering = ['-timestamp', '-id']
         indexes = [
             models.Index(fields=['-timestamp']),
             models.Index(fields=['event_type', '-timestamp']),
@@ -1010,6 +1059,7 @@ class SystemNotification(models.Model):
         ANNOUNCEMENT = 'announcement', 'System Announcement'
         WARNING = 'warning', 'Warning'
         INFO = 'info', 'Information'
+        PLUGIN_UPDATE = 'plugin_update', 'Plugin Update Available'
 
     class Priority(models.TextChoices):
         LOW = 'low', 'Low'
@@ -1020,6 +1070,7 @@ class SystemNotification(models.Model):
     class Source(models.TextChoices):
         SYSTEM = 'system', 'System Generated'
         DEVELOPER = 'developer', 'Developer Notification'
+        PLUGIN_MANIFEST = 'plugin_manifest', 'Plugin System Notification'
 
     # Unique identifier for the notification (e.g., 'version-0.19.0', 'setting-proxy-buffer')
     # This allows deduplication and targeted dismissals

@@ -15,10 +15,16 @@ vi.mock('../../../../constants.js', () => ({
     { label: 'US', value: 'us' },
     { label: 'EU', value: 'eu' },
   ],
+  OUTPUT_FORMAT_OPTIONS: [
+    { value: 'mpegts', label: 'MPEG-TS' },
+    { value: 'fmp4', label: 'fMP4 (fragmented MP4)' },
+    { value: 'hls', label: 'HLS' },
+  ],
 }));
 
 // ── Utility mocks ──────────────────────────────────────────────────────────────
 vi.mock('../../../../utils/pages/SettingsUtils.js', () => ({
+  HDHR_TUNER_COUNT_MAX: 99,
   getChangedGroupSettings: vi.fn(),
   parseGroupSettings: vi.fn(),
   rehashStreams: vi.fn(),
@@ -114,6 +120,41 @@ vi.mock('@mantine/core', () => ({
       </select>
     </div>
   ),
+  NumberInput: ({
+    label,
+    id,
+    value,
+    placeholder,
+    description,
+    onChange,
+    onValueChange,
+    startValue,
+  }) => (
+    <div>
+      <label htmlFor={id}>{label}</label>
+      <input
+        data-testid={id}
+        id={id}
+        aria-label={label}
+        placeholder={placeholder}
+        data-start-value={startValue}
+        value={value}
+        onChange={(e) => {
+          const raw = e.target.value;
+          onChange?.(raw);
+          onValueChange?.(
+            {
+              value: raw,
+              formattedValue: raw,
+              floatValue: raw === '' ? undefined : Number(raw),
+            },
+            { source: 'event' }
+          );
+        }}
+      />
+      <span>{description}</span>
+    </div>
+  ),
   Select: ({ label, id, data, ...rest }) => (
     <div>
       <label htmlFor={id}>{label}</label>
@@ -176,6 +217,8 @@ const mockFormValues = {
   default_stream_profile: '2',
   m3u_hash_key: ['name'],
   hdhr_output_profile_id: null,
+  hdhr_output_format: 'mpegts',
+  hdhr_tuner_count: 0,
 };
 
 const makeFormMock = (overrides = {}) => ({
@@ -295,6 +338,18 @@ describe('StreamSettingsForm', () => {
     it('renders the M3U Hash Key multiselect', () => {
       render(<StreamSettingsForm active={true} />);
       expect(screen.getByTestId('m3u_hash_key')).toBeInTheDocument();
+    });
+
+    it('renders the HDHR Default Output Format select with MPEG-TS, fMP4, HLS, and system', () => {
+      render(<StreamSettingsForm active={true} />);
+      const select = screen.getByTestId('hdhr_output_format');
+      expect(
+        screen.getByLabelText('HDHR Default Output Format')
+      ).toBe(select);
+      const options = within(select)
+        .getAllByRole('option')
+        .map((o) => o.value);
+      expect(options).toEqual(['system', 'mpegts', 'fmp4', 'hls']);
     });
 
     it('populates user agent options from store', () => {
@@ -762,6 +817,49 @@ describe('StreamSettingsForm', () => {
     });
   });
 
+  describe('HDHR Tuner Count', () => {
+    it('shows Auto as an empty field with a placeholder', () => {
+      render(<StreamSettingsForm active />);
+      const input = screen.getByTestId('hdhr_tuner_count');
+
+      expect(input).toHaveValue('');
+      expect(input).toHaveAttribute('placeholder', 'Auto');
+      expect(input).toHaveAttribute('data-start-value', '1');
+      expect(
+        screen.getByText(/does not limit actual connections/)
+      ).toBeInTheDocument();
+    });
+
+    it('shows a configured value', () => {
+      setupMocks({
+        formOverrides: {
+          values: { ...mockFormValues, hdhr_tuner_count: 20 },
+        },
+      });
+      render(<StreamSettingsForm active />);
+
+      expect(screen.getByTestId('hdhr_tuner_count')).toHaveValue('20');
+    });
+
+    it('stores a typed number, and 0 when the field is cleared', () => {
+      const setFieldValue = vi.fn();
+      setupMocks({
+        formOverrides: {
+          values: { ...mockFormValues, hdhr_tuner_count: 20 },
+          setFieldValue,
+        },
+      });
+      render(<StreamSettingsForm active />);
+      const input = screen.getByTestId('hdhr_tuner_count');
+
+      fireEvent.change(input, { target: { value: '12' } });
+      expect(setFieldValue).toHaveBeenLastCalledWith('hdhr_tuner_count', 12);
+
+      fireEvent.change(input, { target: { value: '' } });
+      expect(setFieldValue).toHaveBeenLastCalledWith('hdhr_tuner_count', 0);
+    });
+  });
+
   // ── getInputProps wiring ───────────────────────────────────────────────────
   describe('getInputProps wiring', () => {
     it('calls getInputProps for default_user_agent', () => {
@@ -781,6 +879,11 @@ describe('StreamSettingsForm', () => {
       expect(formMock.getInputProps).toHaveBeenCalledWith(
         'default_output_format'
       );
+    });
+
+    it('calls getInputProps for hdhr_output_format', () => {
+      render(<StreamSettingsForm active={true} />);
+      expect(formMock.getInputProps).toHaveBeenCalledWith('hdhr_output_format');
     });
 
     it('calls getInputProps for m3u_hash_key', () => {

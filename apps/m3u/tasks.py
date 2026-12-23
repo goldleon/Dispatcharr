@@ -10,6 +10,8 @@ import gzip, zipfile
 import lzma
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from celery import shared_task
+from dispatcharr.safe_mode import skip_periodic_refresh
+from apps.plugins.internal_tasks import plugin_callable_task
 from django.conf import settings
 from django.db import models, transaction
 from .models import CUSTOM_M3U_ACCOUNT_NAME, M3UAccount
@@ -17,13 +19,17 @@ from apps.channels.models import (
     Stream,
     ChannelGroup,
     ChannelGroupM3UAccount,
+    ChannelStream,
 )
 from django.utils import timezone
 import time
 import json
 from core.utils import (
+    ACCEPT_M3U,
     acquire_task_lock,
     release_task_lock,
+    acquire_owned_task_lock,
+    release_owned_task_lock,
     TaskLockRenewer,
     natural_sort_key,
     log_system_event,
@@ -218,8 +224,10 @@ def fetch_m3u_lines(account, use_cache=False):
                 logger.debug(
                     f"Using user agent: {user_agent} for M3U account: {account.name}"
                 )
-                headers = {"User-Agent": user_agent}
-                headers = build_upstream_headers(headers)
+                headers = build_upstream_headers({
+                    "User-Agent": user_agent,
+                    "Accept": ACCEPT_M3U,
+                })
                 logger.info(f"Fetching from URL {account.server_url}")
                 
                  # Set account status to FETCHING before starting download
@@ -739,6 +747,7 @@ def iter_m3u_entries(lines):
 
 
 @shared_task
+@skip_periodic_refresh("Scheduled M3U refresh skipped in safe mode.")
 def refresh_m3u_accounts():
     """Queue background parse for all active M3UAccounts."""
     active_accounts = M3UAccount.objects.filter(is_active=True)
@@ -1369,6 +1378,7 @@ def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filt
     batch_now = timezone.now()
 
     name_max_length = Stream._meta.get_field('name').max_length
+    url_max_length = Stream._meta.get_field('url').max_length
 
     logger.debug(f"Processing batch of {len(batch)} for M3U account {account_id}")
     if compiled_filters:
@@ -1384,9 +1394,11 @@ def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filt
         try:
             name, url = stream_info["name"], stream_info["url"]
 
-            # Validate URL length - maximum of 4096 characters
-            if url and len(url) > 4096:
-                logger.warning(f"Skipping stream '{name}': URL too long ({len(url)} characters, max 4096)")
+            if url and len(url) > url_max_length:
+                logger.warning(
+                    f"Skipping stream '{name}': URL too long "
+                    f"({len(url)} characters, max {url_max_length})"
+                )
                 continue
 
             name = truncate_with_warning(
@@ -1669,7 +1681,10 @@ def _process_stream_batches_with_retry(
                     streams_updated += updated_count
                     streams_unchanged += unchanged_count
 
-                progress = int((completed_batches / total_batches) * 100)
+                # 100 is reserved for the final update in
+                # _refresh_single_m3u_account_impl, which carries the counts:
+                # the frontend treats any parsing update at 100 as completion.
+                progress = min(99, int((completed_batches / total_batches) * 100))
                 current_elapsed = time.time() - start_time
 
                 if progress > 0:
@@ -1710,8 +1725,59 @@ def _process_stream_batches_with_retry(
     return streams_created, streams_updated, streams_unchanged, failed_batch_count
 
 
+def _delete_streams_by_ids(stream_ids):
+    """Delete streams and their channel links under row locks.
+
+    ``ChannelStream.stream`` FKs are DEFERRABLE INITIALLY DEFERRED. Django's
+    collector snapshots related links before deleting, so a concurrent
+    ``ChannelStream`` insert after collect and before commit fails the cleanup
+    COMMIT with ForeignKeyViolation. ``select_for_update`` on the stream rows
+    blocks those inserts (they need KEY SHARE on the stream) until we commit.
+
+    Links are removed with ``_raw_delete`` so cascaded per-row catch-up signals
+    do not hold the lock open. Catch-up is rolled up in the same transaction as
+    the deletes: a rollup failure rolls the batch back instead of leaving streams
+    gone with stale channel flags. Deadlock retry is unavailable inside that
+    atomic block; a deadlock fails the batch and the next refresh retries it.
+    """
+    from apps.channels.utils import rollup_catchup_for_channels
+
+    ids = list(stream_ids)
+    if not ids:
+        return 0
+
+    deleted = 0
+    using = Stream.objects.db
+
+    for offset in range(0, len(ids), BATCH_SIZE):
+        batch = ids[offset : offset + BATCH_SIZE]
+        with transaction.atomic():
+            locked_ids = list(
+                Stream.objects.select_for_update()
+                .filter(id__in=batch)
+                .order_by("id")
+                .values_list("id", flat=True)
+            )
+            if not locked_ids:
+                continue
+            affected_channel_ids = list(
+                ChannelStream.objects.filter(stream_id__in=locked_ids)
+                .values_list("channel_id", flat=True)
+                .distinct()
+            )
+            ChannelStream.objects.filter(stream_id__in=locked_ids)._raw_delete(using)
+            Stream.objects.filter(id__in=locked_ids)._raw_delete(using)
+            if affected_channel_ids:
+                # Same transaction as the deletes. retry_on_deadlock cannot run
+                # here; a deadlock aborts the batch and leaves streams in place.
+                rollup_catchup_for_channels(affected_channel_ids)
+            deleted += len(locked_ids)
+
+    return deleted
+
+
 def cleanup_streams(account_id, scan_start_time=timezone.now):
-    account = M3UAccount.objects.select_related("user_agent").get(id=account_id, is_active=True)
+    account = M3UAccount.objects.get(id=account_id, is_active=True)
     existing_groups = ChannelGroup.objects.filter(
         m3u_accounts__m3u_account=account,
         m3u_accounts__enabled=True,
@@ -1726,45 +1792,37 @@ def cleanup_streams(account_id, scan_start_time=timezone.now):
         f"Removing streams not seen since {stale_cutoff} for M3U account {account_id}"
     )
 
-    # Delete streams that are not in active groups
-    streams_to_delete = Stream.objects.filter(m3u_account=account).exclude(
-        channel_group__in=existing_groups
+    # Streams that are not in active groups
+    group_filtered_ids = list(
+        Stream.objects.filter(m3u_account=account)
+        .exclude(channel_group__in=existing_groups)
+        .values_list("id", flat=True)
     )
 
-    # Also delete streams that haven't been seen for longer than stale_stream_days
-    stale_streams = Stream.objects.filter(
-        m3u_account=account, last_seen__lt=stale_cutoff
+    # Streams that haven't been seen for longer than stale_stream_days
+    stale_ids = list(
+        Stream.objects.filter(
+            m3u_account=account, last_seen__lt=stale_cutoff
+        ).values_list("id", flat=True)
     )
 
-    deleted_count = streams_to_delete.count()
-    stale_count = stale_streams.count()
+    deleted_count = len(group_filtered_ids)
+    stale_count = len(stale_ids)
 
-    # Optimized chunked deletion to prevent database locks and memory blowup
-    def chunked_delete(queryset, chunk_size=5000):
-        total = 0
-        while True:
-            # Get IDs for the next batch to ensure clean deletion
-            pks = list(queryset.values_list('pk', flat=True)[:chunk_size])
-            if not pks:
-                break
-            # Delete only those specific IDs
-            queryset.model.objects.filter(pk__in=pks).delete()
-            total += len(pks)
-        return total
+    # A stream can match both filters; delete each id once.
+    stream_ids = list(dict.fromkeys(group_filtered_ids + stale_ids))
+    total_deleted = _delete_streams_by_ids(stream_ids)
 
-    chunked_delete(streams_to_delete)
-    chunked_delete(stale_streams)
-
-    total_deleted = deleted_count + stale_count
     logger.info(
-        f"Cleanup for M3U account {account_id} complete: {deleted_count} streams removed due to group filter, {stale_count} removed as stale"
+        f"Cleanup for M3U account {account_id} complete: {total_deleted} streams removed "
+        f"({deleted_count} matched the group filter, {stale_count} matched the stale cutoff)"
     )
 
-    # Return the total count of deleted streams
     return total_deleted
 
 
 @shared_task
+@skip_periodic_refresh(("Scheduled M3U refresh skipped in safe mode.", None))
 def refresh_m3u_groups(account_id, use_cache=False, full_refresh=False, scan_start_time=None):
     """Refresh M3U groups for an account.
 
@@ -1864,15 +1922,6 @@ def refresh_m3u_groups(account_id, use_cache=False, full_refresh=False, scan_sta
                     account.server_url, account.username, account.password, user_agent_string
                 ) as xc_client:
                     logger.info(f"XCClient instance created successfully")
-
-                    # Queue async profile refresh task to run in background
-                    # This prevents any delay in the main refresh process
-                    try:
-                        logger.info(f"Queueing background profile refresh for account {account.name}")
-                        refresh_account_profiles.delay(account.id)
-                    except Exception as e:
-                        logger.warning(f"Failed to queue profile refresh task: {str(e)}")
-                        # Don't fail the main refresh if profile refresh can't be queued
 
                     # Get categories with detailed error handling
                     try:
@@ -2201,57 +2250,10 @@ def _classify_sync_failure(exc):
 
 
 def rollup_channel_catchup_fields(account_id):
-    """Roll up catch-up flags from streams to channels (active accounts only).
+    """Compat wrapper around ``rollup_catchup_for_account`` for existing callers."""
+    from apps.channels.utils import rollup_catchup_for_account
 
-    Both the aggregate update and the self-heal pass are limited to channels
-    that still have at least one stream from *account_id*.
-    """
-    from django.db import connection
-
-    account_channels = """
-        SELECT DISTINCT cs.channel_id
-        FROM dispatcharr_channels_channelstream cs
-        JOIN dispatcharr_channels_stream s ON s.id = cs.stream_id
-        WHERE s.m3u_account_id = %s
-    """
-
-    with connection.cursor() as cur:
-        cur.execute(f"""
-            WITH agg AS (
-                SELECT
-                    cs.channel_id,
-                    bool_or(s.is_catchup AND a.is_active)  AS any_catchup,
-                    MAX(s.catchup_days) FILTER (WHERE s.is_catchup AND a.is_active) AS max_days
-                FROM dispatcharr_channels_channelstream cs
-                JOIN dispatcharr_channels_stream s ON s.id = cs.stream_id
-                JOIN m3u_m3uaccount a ON a.id = s.m3u_account_id
-                WHERE cs.channel_id IN ({account_channels})
-                GROUP BY cs.channel_id
-            )
-            UPDATE dispatcharr_channels_channel c
-            SET
-                is_catchup   = COALESCE(agg.any_catchup, FALSE),
-                catchup_days = COALESCE(agg.max_days, 0)
-            FROM agg
-            WHERE c.id = agg.channel_id
-        """, [account_id])
-
-        # Self-heal stale is_catchup flags on account-linked channels only.
-        cur.execute(f"""
-            UPDATE dispatcharr_channels_channel c
-            SET is_catchup = FALSE, catchup_days = 0
-            WHERE c.is_catchup = TRUE
-              AND c.id IN ({account_channels})
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM dispatcharr_channels_channelstream cs
-                  JOIN dispatcharr_channels_stream s ON s.id = cs.stream_id
-                  JOIN m3u_m3uaccount a ON a.id = s.m3u_account_id
-                  WHERE cs.channel_id = c.id
-                    AND s.is_catchup = TRUE
-                    AND a.is_active = TRUE
-              )
-        """, [account_id])
+    rollup_catchup_for_account(account_id)
 
 
 @shared_task
@@ -3641,22 +3643,52 @@ def refresh_account_info(profile_id):
 
         release_task_lock("refresh_account_info", profile_id)
         return error_msg
+def queue_vod_refresh(account_id):
+    try:
+        from apps.vod.tasks import refresh_vod_content
+        refresh_vod_content.delay(account_id)
+    except Exception:
+        logger.exception("Failed to queue VOD refresh for account %s", account_id)
+
+
+@shared_task
+def refresh_profiles_then_vod(account_id, refresh_vod=False):
+    """Run profile requests before starting the optional automatic VOD refresh."""
+    try:
+        refresh_account_profiles(account_id)
+    finally:
+        if refresh_vod:
+            queue_vod_refresh(account_id)
+
+
+def queue_xc_refresh_continuation(account_id, refresh_vod=False):
+    try:
+        refresh_profiles_then_vod.delay(account_id, refresh_vod)
+    except Exception:
+        logger.exception("Failed to queue XC refresh continuation for account %s", account_id)
+        if refresh_vod:
+            queue_vod_refresh(account_id)
+
+
+@plugin_callable_task
 @shared_task(time_limit=3600, soft_time_limit=3500)
+@skip_periodic_refresh("Scheduled M3U refresh skipped in safe mode.")
 def refresh_single_m3u_account(account_id):
     """Splits M3U processing into chunks and dispatches them as parallel tasks."""
-    if not acquire_task_lock("refresh_single_m3u_account", account_id):
+    lock_token = acquire_owned_task_lock("refresh_single_m3u_account", account_id)
+    if not lock_token:
         return f"Task already running for account_id={account_id}."
 
     # Keep the lock alive while this long-running task is working.
     # Without renewal, the 300s lock TTL can expire during large
     # downloads/parses, allowing duplicate tasks to start.
-    lock_renewer = TaskLockRenewer("refresh_single_m3u_account", account_id)
-    lock_renewer.start()
-
-    _release_task_db_connection()
-
+    lock_renewer = None
+    continuation = {"profiles": False, "vod": False}
     try:
-        return _refresh_single_m3u_account_impl(account_id)
+        lock_renewer = TaskLockRenewer("refresh_single_m3u_account", account_id, expected_value=lock_token)
+        lock_renewer.start()
+        _release_task_db_connection()
+        return _refresh_single_m3u_account_impl(account_id, continuation)
     except Exception as e:
         logger.error(
             f"refresh_single_m3u_account failed for account {account_id}: {e}",
@@ -3680,13 +3712,20 @@ def refresh_single_m3u_account(account_id):
             ws_error=str(e)[:500],
         )
     finally:
-        _ensure_m3u_refresh_terminal_status(account_id)
-        _release_task_db_connection()
-        lock_renewer.stop()
-        release_task_lock("refresh_single_m3u_account", account_id)
+        try:
+            if continuation["profiles"]:
+                queue_xc_refresh_continuation(account_id, continuation["vod"])
+            _ensure_m3u_refresh_terminal_status(account_id)
+            _release_task_db_connection()
+        finally:
+            try:
+                if lock_renewer is not None:
+                    lock_renewer.stop()
+            finally:
+                release_owned_task_lock("refresh_single_m3u_account", account_id, lock_token)
 
 
-def _refresh_single_m3u_account_impl(account_id):
+def _refresh_single_m3u_account_impl(account_id, continuation=None):
     """Implementation of M3U account refresh with guaranteed memory cleanup."""
     # Record start time
     refresh_start_timestamp = timezone.now()  # For the cleanup function
@@ -3702,6 +3741,9 @@ def _refresh_single_m3u_account_impl(account_id):
         if not account.is_active:
             logger.debug(f"Account {account_id} is not active, skipping.")
             return
+
+        if continuation is not None and account.account_type == M3UAccount.Types.XC:
+            continuation["profiles"] = True
 
         # Set status to fetching and replace stale completion messages.
         _set_m3u_account_status(
@@ -4198,13 +4240,10 @@ def _refresh_single_m3u_account_impl(account_id):
 
         # Trigger VOD refresh if enabled and account is XtreamCodes type
         if vod_enabled and account.account_type == M3UAccount.Types.XC:
-            logger.info(f"VOD is enabled for account {account_id}, triggering VOD refresh")
-            try:
-                from apps.vod.tasks import refresh_vod_content
-                refresh_vod_content.delay(account_id)
-                logger.info(f"VOD refresh task queued for account {account_id}")
-            except Exception as e:
-                logger.error(f"Failed to queue VOD refresh for account {account_id}: {str(e)}")
+            if continuation is not None:
+                continuation["vod"] = True
+            else:
+                queue_xc_refresh_continuation(account_id, refresh_vod=True)
 
     except Exception as e:
         logger.error(f"Error processing M3U for account {account_id}: {str(e)}")

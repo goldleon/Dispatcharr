@@ -5,13 +5,21 @@ import useStreamProfilesStore from '../../../store/streamProfiles.jsx';
 import useOutputProfilesStore from '../../../store/outputProfiles.jsx';
 import React, { useEffect, useState } from 'react';
 import {
+  HDHR_TUNER_COUNT_MAX,
   getChangedGroupSettings,
   parseGroupSettings,
   rehashStreams,
   saveGroupSettings,
 } from '../../../utils/pages/SettingsUtils.js';
 import useSettingsSaveGuard from '../../../hooks/useSettingsSaveGuard.jsx';
-import { Alert, Button, Flex, MultiSelect, Select } from '@mantine/core';
+import {
+  Alert,
+  Button,
+  Flex,
+  MultiSelect,
+  NumberInput,
+  Select,
+} from '@mantine/core';
 import ConfirmationDialog from '../../ConfirmationDialog.jsx';
 import { useForm } from '@mantine/form';
 import {
@@ -19,6 +27,7 @@ import {
   getStreamSettingsFormValidation,
 } from '../../../utils/forms/settings/StreamSettingsFormUtils.js';
 import { M3U_HASH_KEY_OPTIONS } from '../../../utils/m3uHashKey.js';
+import { OUTPUT_FORMAT_OPTIONS } from '../../../constants.js';
 
 const STREAM_GROUP = 'stream_settings';
 
@@ -161,6 +170,9 @@ const StreamSettingsForm = React.memo(({ active }) => {
     }
   };
 
+  const hdhrTunerCount = Number(form.values['hdhr_tuner_count']);
+  const isTunerCountAuto = !(hdhrTunerCount > 0);
+
   return (
     <>
       <form onSubmit={form.onSubmit(onSubmit)}>
@@ -197,11 +209,7 @@ const StreamSettingsForm = React.memo(({ active }) => {
           name="default_output_format"
           label="Default Output Format"
           description="Container format used when proxying streams. MPEG-TS is broadly compatible with media players and devices; fMP4 has better support for modern codecs like AV1 and is preferred by some newer clients; HLS serves a segmented playlist for native Apple players and web playback."
-          data={[
-            { value: 'mpegts', label: 'MPEG-TS' },
-            { value: 'fmp4', label: 'fMP4 (fragmented MP4)' },
-            { value: 'hls', label: 'HLS' },
-          ]}
+          data={OUTPUT_FORMAT_OPTIONS}
         />
         <Select
           label="HDHR Default Output Profile"
@@ -223,6 +231,62 @@ const StreamSettingsForm = React.memo(({ active }) => {
           data={outputProfiles
             .filter((p) => p.is_active)
             .map((p) => ({ value: `${p.id}`, label: p.name }))}
+        />
+        <Select
+          {...form.getInputProps('hdhr_output_format')}
+          id="hdhr_output_format"
+          name="hdhr_output_format"
+          label="HDHR Default Output Format"
+          description="Override Default Output Format for HDHR stream URLs. Most HDHR clients expect MPEG-TS."
+          data={[
+            { value: 'system', label: 'System Default' },
+            ...OUTPUT_FORMAT_OPTIONS,
+          ]}
+        />
+        <NumberInput
+          id="hdhr_tuner_count"
+          name="hdhr_tuner_count"
+          label="HDHR Tuner Count"
+          description="Tuner count reported to HDHR clients in discover.json. Auto calculates it from your M3U profiles and custom streams. This does not limit actual connections."
+          placeholder="Auto"
+          min={0}
+          max={HDHR_TUNER_COUNT_MAX}
+          // Empty means Auto (stored as 0). Mantine steps an empty field
+          // from startValue in both directions, so startValue={1} lets
+          // stepping up leave Auto while onValueChange ignores decrement
+          // when the field is already Auto.
+          startValue={1}
+          allowDecimal={false}
+          allowNegative={false}
+          isAllowed={({ floatValue }) => {
+            if (floatValue === undefined) {
+              return true;
+            }
+            if (isTunerCountAuto && floatValue === 0) {
+              return false;
+            }
+            return floatValue <= HDHR_TUNER_COUNT_MAX;
+          }}
+          className={
+            isTunerCountAuto ? 'number-input-down-disabled' : undefined
+          }
+          // Non-positive values are Auto and shown as an empty field.
+          value={isTunerCountAuto ? '' : form.values['hdhr_tuner_count']}
+          onValueChange={({ floatValue }, { source }) => {
+            if (source === 'prop') {
+              return;
+            }
+            if (source === 'decrement' && isTunerCountAuto) {
+              return;
+            }
+            const next = Number(floatValue);
+            form.setFieldValue(
+              'hdhr_tuner_count',
+              Number.isFinite(next) && next > 0
+                ? Math.min(Math.trunc(next), HDHR_TUNER_COUNT_MAX)
+                : 0
+            );
+          }}
         />
 
         <MultiSelect

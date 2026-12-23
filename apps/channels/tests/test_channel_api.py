@@ -419,6 +419,117 @@ class ChannelListEffectiveOrderingTests(TestCase):
             [1.0, 2.0, 3.0],
         )
 
+    def test_unranked_group_order_falls_back_to_alphabetical_group_name(self):
+        alpha = ChannelGroup.objects.create(name="alpha Group")
+        zeta = ChannelGroup.objects.create(name="Zeta Group")
+        alpha_second = Channel.objects.create(
+            name="Alpha Second", channel_number=100, channel_group=alpha
+        )
+        alpha_first = Channel.objects.create(
+            name="Alpha First", channel_number=50, channel_group=alpha
+        )
+        zeta_channel = Channel.objects.create(
+            name="Zeta First", channel_number=0.5, channel_group=zeta
+        )
+
+        asc_response = self.client.get(
+            "/api/channels/channels/", {"ordering": "group_order", "page_size": 50}
+        )
+        self.assertEqual(asc_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [row["id"] for row in asc_response.data["results"]],
+            [
+                alpha_first.id,
+                alpha_second.id,
+                self.channel_a.id,
+                self.channel_b.id,
+                self.channel_c.id,
+                zeta_channel.id,
+            ],
+        )
+
+        desc_response = self.client.get(
+            "/api/channels/channels/", {"ordering": "-group_order", "page_size": 50}
+        )
+        self.assertEqual(desc_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [row["id"] for row in desc_response.data["results"]],
+            [
+                zeta_channel.id,
+                self.channel_a.id,
+                self.channel_b.id,
+                self.channel_c.id,
+                alpha_first.id,
+                alpha_second.id,
+            ],
+        )
+
+    def test_group_order_places_ungrouped_channels_after_groups(self):
+        ungrouped = Channel.objects.create(name="Ungrouped", channel_number=0.5)
+
+        response = self.client.get(
+            "/api/channels/channels/", {"ordering": "group_order", "page_size": 50}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["results"][-1]["id"], ungrouped.id)
+
+    def test_descending_group_order_reverses_ranked_and_unranked_groups(self):
+        first_ranked = ChannelGroup.objects.create(name="First Ranked", sort_order=0)
+        second_ranked = ChannelGroup.objects.create(name="Second Ranked", sort_order=1)
+        zeta_unranked = ChannelGroup.objects.create(name="Zeta Unranked")
+        ch_r1 = Channel.objects.create(
+            name="R1", channel_number=20, channel_group=first_ranked
+        )
+        ch_r2_a = Channel.objects.create(
+            name="R2A", channel_number=10, channel_group=second_ranked
+        )
+        ch_r2_b = Channel.objects.create(
+            name="R2B", channel_number=11, channel_group=second_ranked
+        )
+        ch_u_zeta = Channel.objects.create(
+            name="UZeta", channel_number=0.5, channel_group=zeta_unranked
+        )
+        ungrouped = Channel.objects.create(name="Ungrouped", channel_number=0.2)
+
+        response = self.client.get(
+            "/api/channels/channels/", {"ordering": "-group_order", "page_size": 50}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [row["id"] for row in response.data["results"]],
+            [
+                ch_r2_a.id,
+                ch_r2_b.id,
+                ch_r1.id,
+                ch_u_zeta.id,
+                self.channel_a.id,
+                self.channel_b.id,
+                self.channel_c.id,
+                ungrouped.id,
+            ],
+        )
+
+    def test_group_order_uses_override_even_when_target_is_unranked(self):
+        self.group.sort_order = 0
+        self.group.save(update_fields=["sort_order"])
+        unranked = ChannelGroup.objects.create(name="Unranked")
+        ChannelOverride.objects.filter(channel=self.channel_a).update(
+            channel_group=unranked
+        )
+
+        response = self.client.get(
+            "/api/channels/channels/",
+            {"ordering": "group_order", "page_size": 50},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [row["id"] for row in response.data["results"]],
+            [self.channel_b.id, self.channel_c.id, self.channel_a.id],
+        )
+
     def test_list_orders_by_effective_name(self):
         response = self.client.get(
             "/api/channels/channels/",
@@ -939,6 +1050,43 @@ class ChannelListEffectiveFilterTests(TestCase):
     def test_epg_filter_uses_override_epg(self):
         self.assertEqual(self._ids(epg="Filter Src"), {self.overridden.id})
         self.assertEqual(self._ids(epg="null"), {self.plain.id})
+
+    def test_epg_filter_name_is_exact_not_prefix(self):
+        from apps.epg.models import EPGData, EPGSource
+
+        base = EPGSource.objects.create(
+            name="7-day Gracenote", source_type="xmltv"
+        )
+        us = EPGSource.objects.create(
+            name="7-day Gracenote US", source_type="xmltv"
+        )
+        uk = EPGSource.objects.create(
+            name="7-day Gracenote UK", source_type="xmltv"
+        )
+        base_epg = EPGData.objects.create(
+            tvg_id="base.epg", name="Base", epg_source=base
+        )
+        us_epg = EPGData.objects.create(
+            tvg_id="us.epg", name="US", epg_source=us
+        )
+        uk_epg = EPGData.objects.create(
+            tvg_id="uk.epg", name="UK", epg_source=uk
+        )
+        ch_base = Channel.objects.create(
+            channel_number=10.0, name="Base Ch", epg_data=base_epg
+        )
+        ch_us = Channel.objects.create(
+            channel_number=11.0, name="US Ch", epg_data=us_epg
+        )
+        ch_uk = Channel.objects.create(
+            channel_number=12.0, name="UK Ch", epg_data=uk_epg
+        )
+
+        self.assertEqual(self._ids(epg="7-day Gracenote"), {ch_base.id})
+        self.assertEqual(
+            self._ids(epg="7-day Gracenote US,7-day Gracenote UK"),
+            {ch_us.id, ch_uk.id},
+        )
 
     def test_unassigned_epg_flag_ignores_override_only_assignment(self):
         self.plain.epg_data = self.epg
@@ -1662,6 +1810,146 @@ class ChannelGroupEffectiveCountTests(TestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["channel_count"], 0)
+
+    def test_admin_can_save_group_order_in_one_request(self):
+        response = self.client.post(
+            "/api/channels/groups/reorder/",
+            {"group_ids": [self.target.id, self.source.id]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.source.refresh_from_db()
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.sort_order, 0)
+        self.assertEqual(self.source.sort_order, 1)
+
+    def test_group_list_preserves_fractional_minimum(self):
+        ChannelOverride.objects.filter(channel_group=self.target).update(channel_number=1.9)
+        response = self.client.get("/api/channels/groups/")
+        numbers = {row["id"]: row["min_channel_number"] for row in response.data}
+        self.assertEqual(numbers[self.target.id], 1.9)
+
+    def test_non_admin_cannot_reorder(self):
+        self.user.user_level = 1
+        self.user.save(update_fields=["user_level"])
+        response = self.client.post(
+            "/api/channels/groups/reorder/", {"group_ids": [self.target.id]}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_reorder_replaces_ranks_and_empty_list_resets_all(self):
+        self.source.sort_order = 0
+        self.source.save(update_fields=["sort_order"])
+        for ids, expected in [([self.target.id], 0), ([], None)]:
+            with self.subTest(ids=ids):
+                response = self.client.post(
+                    "/api/channels/groups/reorder/", {"group_ids": ids}, format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+                self.source.refresh_from_db()
+                self.target.refresh_from_db()
+                self.assertIsNone(self.source.sort_order)
+                self.assertEqual(self.target.sort_order, expected)
+
+    def test_reorder_rejects_unknown_group_ids(self):
+        response = self.client.post(
+            "/api/channels/groups/reorder/",
+            {"group_ids": [self.source.id, 999999]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_renaming_ranked_claimed_provider_group_preserves_sort_order(self):
+        account = M3UAccount.objects.create(
+            name="Rename Rank Provider",
+            server_url="http://example.com/list.m3u",
+        )
+        claimed = ChannelGroup.objects.create_manual(name="Claimed Sports")
+        claimed.sort_order = 0
+        claimed.save(update_fields=["sort_order"])
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=claimed,
+            m3u_account=account,
+        )
+        Channel.objects.create(
+            name="Manual Ch",
+            channel_number=5.0,
+            channel_group=claimed,
+            auto_created=False,
+        )
+
+        response = self.client.patch(
+            f"/api/channels/groups/{claimed.id}/",
+            {"name": "My Sports"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        renamed = ChannelGroup.objects.get(name="My Sports")
+        claimed.refresh_from_db()
+        self.assertEqual(renamed.sort_order, 0)
+        self.assertEqual(response.data["sort_order"], 0)
+        self.assertIsNone(claimed.sort_order)
+        self.assertIsNone(response.data["demoted_group"]["sort_order"])
+
+    def test_renaming_ranked_provider_group_assigns_distinct_ranks_when_provider_channels_remain(self):
+        account = M3UAccount.objects.create(
+            name="Rename Split Provider",
+            server_url="http://example.com/split.m3u",
+        )
+        claimed = ChannelGroup.objects.create_manual(name="Split Sports")
+        claimed.sort_order = 2
+        claimed.save(update_fields=["sort_order"])
+        following = ChannelGroup.objects.create(name="Following Group", sort_order=3)
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=claimed,
+            m3u_account=account,
+        )
+        Channel.objects.create(
+            name="SplitTest Manual",
+            channel_number=25.0,
+            channel_group=claimed,
+            auto_created=False,
+        )
+        Channel.objects.create(
+            name="SplitTest Provider",
+            channel_number=6.0,
+            channel_group=claimed,
+            auto_created=True,
+        )
+        Channel.objects.create(
+            name="SplitTest Following",
+            channel_number=1.0,
+            channel_group=following,
+        )
+
+        response = self.client.patch(
+            f"/api/channels/groups/{claimed.id}/",
+            {"name": "My Split Sports"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        renamed = ChannelGroup.objects.get(name="My Split Sports")
+        claimed.refresh_from_db()
+        following.refresh_from_db()
+        self.assertEqual(renamed.sort_order, 2)
+        self.assertEqual(claimed.sort_order, 3)
+        self.assertEqual(following.sort_order, 4)
+        self.assertEqual(response.data["sort_order"], 2)
+        self.assertEqual(response.data["demoted_group"]["sort_order"], 3)
+
+        list_response = self.client.get(
+            "/api/channels/channels/",
+            {"ordering": "group_order", "search": "SplitTest", "page_size": 50},
+        )
+        self.assertEqual(list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [row["effective_channel_group_id"] for row in list_response.data["results"]],
+            [renamed.id, claimed.id, following.id],
+        )
 
 
 class ChannelListOnlyCatchupFilterTests(TestCase):

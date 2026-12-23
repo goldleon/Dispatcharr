@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from core.utils import (
     RedisClient,
     TaskLockRenewer,
+    renew_owned_task_lock,
+    release_owned_task_lock,
     send_websocket_update,
 )
 from apps.proxy.live_proxy.channel_status import build_live_channel_stats_data
@@ -21,14 +23,12 @@ from apps.m3u.tasks import refresh_single_m3u_account
 from apps.epg.tasks import refresh_epg_data
 from apps.proxy.tasks import reconcile_profile_connections
 from .models import CoreSettings
+from .watch_directories import EPG_WATCH_DIR, M3U_WATCH_DIR, LOGO_WATCH_DIR
 from apps.channels.models import ChannelStream
 from django.db import transaction
 
 logger = logging.getLogger(__name__)
 
-EPG_WATCH_DIR = '/data/epgs'
-M3U_WATCH_DIR = '/data/m3us'
-LOGO_WATCH_DIR = '/data/logos'
 MIN_AGE_SECONDS = 6
 STARTUP_SKIP_AGE = 30
 REDIS_PREFIX = "processed_file:"
@@ -43,6 +43,20 @@ _last_log_times = {}
 LOG_THROTTLE_SECONDS = 300  # 5 minutes
 # Track if this is the first scan since startup
 _first_scan_completed = False
+
+
+def parse_build_timestamp(value):
+    """Parse compact CI, YYYY-MM-DD_HH-MM-SS and ISO-8601 build timestamps as UTC."""
+    from datetime import datetime, timezone
+
+    for fmt in ("%Y%m%d%H%M%S", "%Y-%m-%d_%H-%M-%S"):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
 
 def throttled_log(logger_method, message, key=None, *args, **kwargs):
     """Only log messages with the same key once per throttle period"""
@@ -64,6 +78,8 @@ def beat_periodic_task():
 @shared_task
 def scan_and_process_files():
     global _first_scan_completed
+    from dispatcharr.safe_mode import automatic_refreshes_allowed
+    refreshes_allowed = automatic_refreshes_allowed()
     redis_client = RedisClient.get_client()
     now = time.time()
 
@@ -73,7 +89,7 @@ def scan_and_process_files():
         throttled_log(logger.warning, f"Watch directories missing: M3U ({os.path.exists(M3U_WATCH_DIR)}), EPG ({os.path.exists(EPG_WATCH_DIR)}), LOGO ({os.path.exists(LOGO_WATCH_DIR)})", "watch_dirs_missing")
 
     # Process M3U files
-    m3u_files = [f for f in os.listdir(M3U_WATCH_DIR)
+    m3u_files = [f for f in (os.listdir(M3U_WATCH_DIR) if refreshes_allowed else [])
                 if os.path.isfile(os.path.join(M3U_WATCH_DIR, f)) and
                 (f.endswith('.m3u') or f.endswith('.m3u8'))]
 
@@ -164,7 +180,7 @@ def scan_and_process_files():
 
     # Process EPG files
     try:
-        epg_files = os.listdir(EPG_WATCH_DIR)
+        epg_files = os.listdir(EPG_WATCH_DIR) if refreshes_allowed else []
         logger.trace(f"Found {len(epg_files)} files in EPG directory")
     except Exception as e:
         logger.error(f"Error listing EPG directory: {e}")
@@ -500,22 +516,8 @@ REHASH_LOCK_HANDOFF_TTL = 2 * 60 * 60
 # Once the task is running, locks use the same 300 second TTL as an M3U
 # refresh and TaskLockRenewer keeps them alive.
 REHASH_LOCK_TTL = 300
-_RELEASE_REHASH_LOCK_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-    return redis.call('del', KEYS[1])
-end
-return 0
-"""
-
-
 def _rehash_lock_key(account_id):
     return f"task_lock_refresh_single_m3u_account_{account_id}"
-
-
-def _decode_lock_value(value):
-    if isinstance(value, bytes):
-        return value.decode()
-    return value
 
 
 def try_acquire_rehash_locks(account_id=None):
@@ -559,12 +561,7 @@ def release_rehash_locks(account_ids, token):
         return
     for aid in account_ids:
         try:
-            redis_client.eval(
-                _RELEASE_REHASH_LOCK_SCRIPT,
-                1,
-                _rehash_lock_key(aid),
-                token,
-            )
+            release_owned_task_lock("refresh_single_m3u_account", aid, token)
         except Exception:
             logger.exception(
                 "Failed to release rehash lock for account %s", aid
@@ -590,16 +587,12 @@ def confirm_preacquired_rehash_locks(account_ids, token):
     blocked = []
     for aid in account_ids:
         lock_key = _rehash_lock_key(aid)
-        current = _decode_lock_value(redis_client.get(lock_key))
-        if current == token:
+        if renew_owned_task_lock("refresh_single_m3u_account", aid, token, REHASH_LOCK_TTL):
             # Shrink the handoff TTL down to the running-task TTL before
             # the renewer takes over.
-            redis_client.expire(lock_key, REHASH_LOCK_TTL)
             owned.append(aid)
             continue
-        if current is None and redis_client.set(
-            lock_key, token, ex=REHASH_LOCK_TTL, nx=True
-        ):
+        if redis_client.set(lock_key, token, ex=REHASH_LOCK_TTL, nx=True):
             owned.append(aid)
             continue
         blocked.append(aid)
@@ -1072,22 +1065,7 @@ def check_for_version_update():
                 return
 
             # Parse timestamps for comparison
-            # Handle both ISO-8601 (modern) and compact (legacy) formats for local build timestamp
-            try:
-                if 'T' in __timestamp__ or ' ' in __timestamp__:
-                    local_dt = datetime.fromisoformat(__timestamp__.replace('Z', '+00:00'))
-                elif '_' in __timestamp__:
-                    # Handle YYYY-MM-DD_HH-MM-SS format
-                    local_dt = datetime.strptime(__timestamp__, "%Y-%m-%d_%H-%M-%S").replace(tzinfo=timezone.utc)
-                else:
-                    local_dt = datetime.strptime(__timestamp__, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-
-                # Ensure local_dt is always timezone-aware for comparison
-                if local_dt.tzinfo is None:
-                    local_dt = local_dt.replace(tzinfo=timezone.utc)
-            except (ValueError, AttributeError, TypeError) as e:
-                logger.error(f"Failed to parse build __timestamp__ '{__timestamp__}': {e}")
-                return
+            local_dt = parse_build_timestamp(__timestamp__)
             docker_dt = datetime.fromisoformat(docker_last_updated.replace('Z', '+00:00'))
 
             # Calculate difference in minutes
@@ -1174,7 +1152,8 @@ def check_for_version_update():
                 )
 
             github_api_url = "https://api.github.com/repos/Dispatcharr/Dispatcharr/releases/latest"
-            headers = {"Accept": "application/vnd.github.v3+json", **DISPATCHARR_HEADERS}
+            # Spread first so the GitHub media type wins over the default JSON Accept.
+            headers = {**DISPATCHARR_HEADERS, "Accept": "application/vnd.github.v3+json"}
             response = requests.get(
                 github_api_url,
                 headers=headers,
@@ -1282,4 +1261,3 @@ def create_setting_recommendation(setting_key, recommended_value, reason, curren
         send_websocket_notification(notification)
 
     return notification
-

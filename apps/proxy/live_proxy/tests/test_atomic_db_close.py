@@ -74,16 +74,19 @@ class InitializeChannelNameLookupTests(SimpleTestCase):
     @patch("apps.proxy.live_proxy.services.channel_service.close_old_connections")
     @patch("apps.proxy.live_proxy.services.channel_service.ProxyServer.get_instance")
     @patch("apps.channels.models.Stream.objects.filter")
-    @patch("apps.channels.models.Channel.objects.filter")
+    @patch("apps.channels.models.Channel.objects.select_related")
     def test_initialize_channel_loads_channel_and_stream_names(
-        self, mock_channel_filter, mock_stream_filter, mock_get_instance, _mock_close
+        self, mock_channel_select, mock_stream_filter, mock_get_instance, _mock_close
     ):
         mock_server = MagicMock()
         mock_server.redis_client = None
         mock_server.initialize_channel.return_value = True
         mock_get_instance.return_value = mock_server
 
-        mock_channel_filter.return_value.values_list.return_value.first.return_value = "Test Channel"
+        # The override-aware channel name comes from get_effective_name().
+        channel = MagicMock()
+        channel.get_effective_name.return_value = "Test Channel"
+        mock_channel_select.return_value.filter.return_value.first.return_value = channel
         mock_stream_filter.return_value.values_list.return_value.first.return_value = "Test Stream"
 
         from apps.proxy.live_proxy.services.channel_service import ChannelService

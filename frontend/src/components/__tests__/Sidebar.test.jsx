@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { BrowserRouter } from 'react-router-dom';
 import Sidebar from '../Sidebar';
 import useChannelsStore from '../../store/channels';
 import useSettingsStore from '../../store/settings';
 import useAuthStore from '../../store/auth';
+import { usePluginStore } from '../../store/plugins';
 import { copyToClipboard } from '../../utils';
 import { USER_LEVELS } from '../../constants';
 
@@ -12,6 +15,7 @@ import { USER_LEVELS } from '../../constants';
 vi.mock('../../store/channels');
 vi.mock('../../store/settings');
 vi.mock('../../store/auth');
+vi.mock('../../store/plugins');
 vi.mock('../../utils', () => ({
   copyToClipboard: vi.fn(),
 }));
@@ -53,7 +57,9 @@ vi.mock('lucide-react', async (importOriginal) => {
     PlugZap: ({ onClick }) => (
       <div data-testid="plug-zap-icon" onClick={onClick} />
     ),
-    LogOut: ({ onClick }) => <div data-testid="logout-icon" onClick={onClick} />,
+    LogOut: ({ onClick }) => (
+      <div data-testid="logout-icon" onClick={onClick} />
+    ),
     User: ({ onClick }) => <div data-testid="user-icon" onClick={onClick} />,
     FileImage: ({ onClick }) => (
       <div data-testid="file-image-icon" onClick={onClick} />
@@ -91,10 +97,18 @@ vi.mock('@mantine/core', async () => {
     Stack: ({ children }) => <div>{children}</div>,
     Box: ({ children }) => <div>{children}</div>,
     Text: ({ children }) => <div>{children}</div>,
-    UnstyledButton: ({ children, onClick, component, to, className }) => {
+    UnstyledButton: ({
+      children,
+      onClick,
+      component,
+      to,
+      className,
+      ...rest
+    }) => {
       const Component = component || 'button';
+
       return (
-        <Component onClick={onClick} to={to} className={className}>
+        <Component onClick={onClick} to={to} className={className} {...rest}>
           {children}
         </Component>
       );
@@ -169,6 +183,7 @@ describe('Sidebar', () => {
     vi.clearAllMocks();
 
     useChannelsStore.mockReturnValue(mockChannels);
+    usePluginStore.mockImplementation((selector) => selector({ plugins: [] }));
     useSettingsStore.mockImplementation((selector) => {
       const state = {
         environment: mockEnvironment,
@@ -183,6 +198,8 @@ describe('Sidebar', () => {
         logout: vi.fn(),
         getNavOrder: () => null,
         getHiddenNav: () => [],
+        getPinnedPlugins: () => [],
+        togglePinnedPlugin: vi.fn(),
       };
       return selector(state);
     });
@@ -202,16 +219,83 @@ describe('Sidebar', () => {
     it('should hide brand name when collapsed', () => {
       renderSidebar({ collapsed: true });
       expect(screen.queryByText('Dispatcharr')).not.toBeInTheDocument();
+      const toggle = screen.getByRole('button', { name: 'Expand sidebar' });
+      expect(toggle.querySelector('img')).toHaveAttribute(
+        'src',
+        '/src/images/logo.png'
+      );
+      expect(toggle.querySelector('.sidebar-toggle-expand')).toBeInTheDocument();
     });
 
-    it('should toggle drawer when brand is clicked', () => {
+    it('does not toggle the expanded sidebar when the brand is clicked', () => {
       const toggleDrawer = vi.fn();
       renderSidebar({ toggleDrawer });
 
       const brand = screen.getByText('Dispatcharr').closest('div');
       fireEvent.click(brand);
 
+      expect(toggleDrawer).not.toHaveBeenCalled();
+    });
+
+    it('should toggle drawer once from the collapse button', () => {
+      const toggleDrawer = vi.fn();
+      renderSidebar({ toggleDrawer });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
+
       expect(toggleDrawer).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByRole('button', { name: 'Expand sidebar' })
+      ).not.toBeInTheDocument();
+    });
+
+    it('should toggle drawer once from the expand button when collapsed', () => {
+      const toggleDrawer = vi.fn();
+      renderSidebar({ collapsed: true, toggleDrawer });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }));
+
+      expect(toggleDrawer).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByRole('button', { name: 'Collapse sidebar' })
+      ).not.toBeInTheDocument();
+    });
+
+    it('keeps keyboard focus on the toggle in both states', async () => {
+      const user = userEvent.setup();
+      const StatefulSidebar = () => {
+        const [collapsed, setCollapsed] = useState(false);
+        return (
+          <Sidebar
+            collapsed={collapsed}
+            toggleDrawer={() => setCollapsed((value) => !value)}
+            drawerWidth={250}
+            miniDrawerWidth={80}
+          />
+        );
+      };
+
+      render(
+        <BrowserRouter>
+          <StatefulSidebar />
+        </BrowserRouter>
+      );
+
+      const toggle = screen.getByRole('button', { name: 'Collapse sidebar' });
+      toggle.focus();
+      await user.keyboard('{Enter}');
+      expect(screen.getByRole('button', { name: 'Expand sidebar' })).toBe(
+        toggle
+      );
+      expect(toggle).toHaveFocus();
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+      await user.keyboard(' ');
+      expect(screen.getByRole('button', { name: 'Collapse sidebar' })).toBe(
+        toggle
+      );
+      expect(toggle).toHaveFocus();
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
     });
   });
 
@@ -226,6 +310,7 @@ describe('Sidebar', () => {
       expect(screen.getByText('DVR')).toBeInTheDocument();
       expect(screen.getByText('Stats')).toBeInTheDocument();
       expect(screen.getByText('Plugins')).toBeInTheDocument();
+      expect(screen.getByText('My Plugins')).toBeInTheDocument();
 
       // Expand System group to access Users
       const systemButton = screen.getByText('System');
@@ -280,6 +365,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -343,6 +430,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -373,6 +462,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -426,6 +517,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -439,6 +532,23 @@ describe('Sidebar', () => {
 
       const nameButton = screen.getByText('Admin');
       fireEvent.click(nameButton);
+
+      expect(screen.getByTestId('user-form')).toBeInTheDocument();
+      expect(screen.getByText('User Form for admin')).toBeInTheDocument();
+    });
+
+    it('should open user form when avatar is clicked and sidebar is expanded', () => {
+      renderSidebar();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Open user form' }));
+
+      expect(screen.getByText('User Form for admin')).toBeInTheDocument();
+    });
+
+    it('should open user form when username avatar is clicked and sidebar is collapsed', () => {
+      renderSidebar({ collapsed: true });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Open user form' }));
 
       expect(screen.getByTestId('user-form')).toBeInTheDocument();
       expect(screen.getByText('User Form for admin')).toBeInTheDocument();
@@ -467,6 +577,8 @@ describe('Sidebar', () => {
           logout: mockLogout,
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -496,6 +608,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -660,6 +774,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });
@@ -679,6 +795,8 @@ describe('Sidebar', () => {
           logout: vi.fn(),
           getNavOrder: () => null,
           getHiddenNav: () => [],
+          getPinnedPlugins: () => [],
+          togglePinnedPlugin: vi.fn(),
         };
         return selector(state);
       });

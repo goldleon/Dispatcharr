@@ -27,6 +27,7 @@ class ErrorBoundary extends React.Component {
   }
 
   componentDidCatch(error, errorInfo) {
+    // A stale lazy chunk after a deploy: reload once automatically.
     if (handleChunkLoadError(error)) {
       return;
     }
@@ -129,6 +130,7 @@ class ErrorBoundary extends React.Component {
       if (this.state.dismissed) return null;
 
       const { inline } = this.props;
+      const isImportError = isChunkLoadError(this.state.error);
       const Heading = inline ? 'h2' : 'h1';
       const panel = (
         <section
@@ -160,36 +162,24 @@ class ErrorBoundary extends React.Component {
           >
             <X size={18} />
           </button>
-          <Heading style={{ marginTop: 0 }}>
-            {isChunkLoadError(this.state.error) ? 'Update Available' : 'Something went wrong'}
-          </Heading>
-          <p>
-            {isChunkLoadError(this.state.error)
-              ? 'A new version of Dispatcharr has been deployed. Please reload the page to load the latest updates.'
-              : this.state.error?.message || 'An unexpected error occurred.'}
-          </p>
+          <Heading style={{ marginTop: 0 }}>Something went wrong</Heading>
+          <p>{this.state.error?.message || 'An unexpected error occurred.'}</p>
+          {isImportError && (
+            <p>
+              This page couldn't load a required file. Dispatcharr may have been
+              updated, or your connection may have been interrupted. Reload the
+              page to try again. Unsaved changes will be lost.
+            </p>
+          )}
           <p style={{ color: '#a1a1aa', fontSize: 14 }}>
-            {isChunkLoadError(this.state.error)
-              ? 'Reloading will fetch the latest assets for your current route.'
-              : 'Copy the diagnostic report when asking for support. It contains the error and React component stacks, route, build mode, and browser.'}
+            Copy the diagnostic report when asking for support. It contains
+            the error and React component stacks, route, build mode, and
+            browser.
           </p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {isChunkLoadError(this.state.error) && (
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                style={{
-                  minWidth: 120,
-                  backgroundColor: '#2563eb',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: 4,
-                  padding: '8px 16px',
-                  cursor: 'pointer',
-                  fontWeight: 500,
-                }}
-              >
-                Reload Page
+            {isImportError && (
+              <button type="button" onClick={() => window.location.reload()}>
+                Reload page
               </button>
             )}
             <button

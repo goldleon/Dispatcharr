@@ -29,7 +29,11 @@ from apps.epg.sd_utils import (
     sd_obtain_token,
     sd_parse_response_payload,
 )
-from apps.epg.utils import fill_original_air_date_if_missing, send_epg_update
+from apps.epg.utils import (
+    fill_original_air_date_if_missing,
+    send_epg_update,
+    to_xmltv_date,
+)
 from core.utils import (
     acquire_task_lock,
     is_task_lock_held,
@@ -902,13 +906,14 @@ def fetch_schedules_direct(
 
     def _sd_req(method, url, **kwargs):
         nonlocal token
-        content_type = kwargs.pop('content_type', 'application/json')
+        # content_type / accept come from kwargs when set; otherwise
+        # sd_authorized_request omits Content-Type on GET/HEAD and defaults
+        # Accept to JSON.
         resp, token = sd_authorized_request(
             method,
             url,
             source=source,
             token=token,
-            content_type=content_type,
             **kwargs,
         )
         return resp
@@ -1640,11 +1645,14 @@ def fetch_schedules_direct(
                 continue
 
             if cached_prog:
-                # Unchanged program — reuse cached data from before surgical delete
+                # Unchanged program, reuse cached data from before surgical delete.
                 title = cached_prog['title'] or 'No Title'
                 desc = cached_prog['description'] or ''
                 episode_title = cached_prog['sub_title'] or ''
-                custom_props = cached_prog['custom_properties'] or {}
+                custom_props = dict(cached_prog['custom_properties'] or {})
+                # Airing flags belong to the schedule slot, not the cached program.
+                for key in ('live', 'new', 'previously_shown', 'premiere'):
+                    custom_props.pop(key, None)
             else:
                 titles = meta.get('titles', [{}])
                 title = titles[0].get('title120', '') if titles else ''
@@ -1781,20 +1789,12 @@ def fetch_schedules_direct(
                 if credits:
                     custom_props['credits'] = credits
 
-                # Airing flags
-                if airing.get('liveTapeDelay') == 'Live':
-                    custom_props['live'] = True
-                if airing.get('new'):
-                    custom_props['new'] = True
-                else:
-                    custom_props['previously_shown'] = True
-                if airing.get('premiere'):
-                    custom_props['premiere'] = True
-
                 # Original air date — full date, not just year.
                 # Keep date for year / production_date compat, and also store the
                 # canonical original-air slot used by the programme API and export.
-                original_air_date = meta.get('originalAirDate', '')
+                # SD sends YYYY-MM-DD; store it in XMLTV form (YYYYMMDD) so the
+                # guide export can write it as is.
+                original_air_date = to_xmltv_date(meta.get('originalAirDate', ''))
                 movie_year = meta.get('movie', {}).get('year', '')
                 if original_air_date:
                     custom_props['date'] = original_air_date
@@ -1833,6 +1833,15 @@ def fetch_schedules_direct(
                 event_details = meta.get('eventDetails', {})
                 if event_details:
                     custom_props['event_details'] = event_details
+
+            if airing.get('liveTapeDelay') == 'Live':
+                custom_props['live'] = True
+            if airing.get('new'):
+                custom_props['new'] = True
+            else:
+                custom_props['previously_shown'] = True
+            if airing.get('premiere'):
+                custom_props['premiere'] = True
 
             all_programs_to_create.append(ProgramData(
                 epg_id=epg_db_id,
