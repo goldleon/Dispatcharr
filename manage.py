@@ -1,5 +1,9 @@
 #!/usr/bin/env python
-from gevent import monkey; monkey.patch_all()  # Patch as early as possible
+import sys as _sys
+if _sys.argv[1:2] != ["test"]:
+    # Patch as early as possible. Tests run unpatched, like upstream: several
+    # suites spawn real threads and subprocess pipes that hang under gevent.
+    from gevent import monkey; monkey.patch_all()
 """Django's command-line utility for administrative tasks."""
 import os
 import sys
