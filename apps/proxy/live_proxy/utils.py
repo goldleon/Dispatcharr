@@ -1,9 +1,35 @@
 import logging
 import re
+import secrets
 from urllib.parse import urlparse
 import inspect
 
+from core.utils import is_uuid, log_system_event as _log_system_event
+
 logger = logging.getLogger("live_proxy")
+
+
+def log_system_event(event_type, channel_id=None, channel_name=None, **details):
+    """Record a live-proxy event against a channel.
+
+    A stream preview worker is not a channel, so its id is not written to the
+    channel UUID column and does not dispatch a channel webhook.
+    """
+    if channel_id is not None and not is_uuid(channel_id):
+        return
+    _log_system_event(
+        event_type,
+        channel_id=channel_id,
+        channel_name=channel_name,
+        **details,
+    )
+
+
+def expand_random_user_agent(user_agent):
+    """Expand all placeholders with one fresh value per upstream attempt."""
+    if user_agent and '{rand}' in user_agent:
+        return user_agent.replace('{rand}', secrets.token_hex(8))
+    return user_agent
 
 
 def resolve_channel_display_name(channel_id, channel_name=None, redis_client=None):
@@ -190,8 +216,13 @@ def posix_spawn_proc(cmd):
             setsid=True,
         )
 
-        import fcntl
-        fcntl.fcntl(stdin_w, fcntl.F_SETFL, fcntl.fcntl(stdin_w, fcntl.F_GETFL) | os.O_NONBLOCK)
+        # Parent ends must be nonblocking: greenlets select then read/write, and
+        # os.read / FileIO.read are not gevent-cooperative. A full stdin pipe or
+        # a select-then-read race on a reused empty pipe would otherwise block
+        # the whole worker thread.
+        os.set_blocking(stdin_w, False)
+        os.set_blocking(stdout_r, False)
+        os.set_blocking(stderr_r, False)
         stdin_file  = os.fdopen(stdin_w,  'wb', buffering=0)
         stdin_w_ok  = True
         stdout_file = os.fdopen(stdout_r, 'rb', buffering=0)

@@ -18,6 +18,8 @@ import psutil  # Add import for memory tracking
 import zipfile
 
 from celery import shared_task
+from dispatcharr.safe_mode import skip_periodic_refresh
+from apps.plugins.internal_tasks import plugin_callable_task
 from django.conf import settings
 from django.db import connection, transaction
 from django.db.models import Q
@@ -29,6 +31,7 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from .models import EPGSource, EPGSourceIndex, EPGData, ProgramData, SDScheduleMD5, SDProgramMD5
 from core.utils import (
+    ACCEPT_XMLTV,
     RedisClient,
     acquire_task_lock,
     is_task_lock_held,
@@ -327,6 +330,35 @@ class _PrependStream:
 # Only the last few KB are needed to confirm the root </tv> closed. Keeps
 # multi-hundred-MB guide checks constant-memory and cheap on I/O.
 _XMLTV_COMPLETENESS_TAIL_BYTES = 8192
+_XMLTV_SCRIPT_OPEN = re.compile(rb'<script\b[^>]*>', re.IGNORECASE)
+_XMLTV_SCRIPT_CLOSE = re.compile(rb'</script\s*>', re.IGNORECASE)
+
+
+def _xmltv_trailer_is_allowed(trailer: bytes) -> bool:
+    """Recognize XML Misc and complete CDN script elements after the root."""
+    pos = 0
+    while pos < len(trailer):
+        if trailer[pos] in b' \t\r\n':
+            pos += 1
+        elif trailer.startswith(b'<!--', pos):
+            end = trailer.find(b'--', pos + 4)
+            if end < 0 or not trailer.startswith(b'-->', end):
+                return False
+            pos = end + 3
+        elif trailer.startswith(b'<?', pos):
+            end = trailer.find(b'?>', pos + 2)
+            if end < 0:
+                return False
+            pos = end + 2
+        else:
+            opening = _XMLTV_SCRIPT_OPEN.match(trailer, pos)
+            if not opening:
+                return False
+            closing = _XMLTV_SCRIPT_CLOSE.search(trailer, opening.end())
+            if not closing:
+                return False
+            pos = closing.end()
+    return True
 
 
 def _xmltv_file_is_complete(file_path: str) -> bool:
@@ -348,7 +380,16 @@ def _xmltv_file_is_complete(file_path: str) -> bool:
             tail = f.read()
     except OSError:
         return False
-    return tail.rstrip().endswith(b'</tv>')
+    pos = tail.find(b'</tv>')
+    while pos >= 0:
+        # Avoid mistaking an obvious unfinished comment or CDATA for the root.
+        prefix = tail[:pos]
+        in_comment = prefix.rfind(b'<!--') > prefix.rfind(b'-->')
+        in_cdata = prefix.rfind(b'<![CDATA[') > prefix.rfind(b']]>')
+        if not in_comment and not in_cdata and _xmltv_trailer_is_allowed(tail[pos + 5:]):
+            return True
+        pos = tail.find(b'</tv>', pos + 5)
+    return False
 
 
 def _unlink_quiet(path: str | None) -> None:
@@ -370,10 +411,10 @@ def _reject_incomplete_xmltv(source, file_path: str, *, ws_action: str) -> bool:
         pass
     logger.error(
         f"Incomplete XMLTV for source {source.name}: {file_path} "
-        f"({size} bytes) does not end with </tv>"
+        f"({size} bytes) has no closing </tv> with a supported trailer"
     )
     msg = (
-        f"EPG file appears incomplete (missing closing </tv>). "
+        f"EPG file appears incomplete (missing closing </tv> or unsupported trailing content). "
         f"Keeping previous data when available; will retry on next refresh."
     )
     _set_epg_source_status(
@@ -498,6 +539,7 @@ def delete_epg_refresh_task_by_id(epg_id):
 
 
 @shared_task
+@skip_periodic_refresh("Scheduled EPG refresh skipped in safe mode.")
 def refresh_all_epg_data():
     logger.info("Starting refresh_epg_data task.")
     # Exclude dummy EPG sources from refresh - they don't need refreshing
@@ -513,7 +555,9 @@ def refresh_all_epg_data():
     return "EPG data refreshed."
 
 
+@plugin_callable_task
 @shared_task(time_limit=14400)
+@skip_periodic_refresh("Scheduled EPG refresh skipped in safe mode.")
 def refresh_epg_data(source_id, force=False, _file_defer_retry=0):
     if not acquire_task_lock('refresh_epg_data', source_id):
         logger.debug(f"EPG refresh for {source_id} already running")
@@ -724,7 +768,8 @@ def fetch_xmltv(source):
                 logger.warning(f"Error retrieving default user agent, using fallback: {e}")
 
         headers = {
-            'User-Agent': user_agent
+            'User-Agent': user_agent,
+            'Accept': ACCEPT_XMLTV,
         }
         headers = build_upstream_headers(headers)
 
@@ -1997,7 +2042,7 @@ def parse_programs_for_tvg_id(epg_id, force=False, _defer_retry=0):
                 program_parser = etree.iterparse(source_file, events=('end',), tag='programme',  remove_blank_text=True, recover=True, resolve_entities=False)
     
                 for _, elem in program_parser:
-                    if elem.get('channel') == epg.tvg_id:
+                    if (elem.get('channel') or '').strip() == epg.tvg_id:
                         try:
                             start_time = parse_xmltv_time(elem.get('start'))
                             end_time = parse_xmltv_time(elem.get('stop'))
@@ -2670,7 +2715,7 @@ def parse_programs_for_source(epg_source, tvg_id=None):
                     loop_count += 1
                     if loop_count % 5000 == 0:
                         gevent.sleep(0)  # Yield control to gevent event loop
-                    channel_id = elem.get('channel')
+                    channel_id = (elem.get('channel') or '').strip()
 
                     if channel_id not in mapped_tvg_ids:
                         skipped_programs += 1

@@ -1,8 +1,13 @@
-from gevent import monkey; monkey.patch_all()  # Patch as early as possible
 """
 WSGI config for dispatcharr project.
 """
 import os
+
+# Import for its side effect, and keep it ahead of Django: a uWSGI gevent worker
+# whose launcher omitted the gevent patch options must be patched before app
+# startup creates the live-proxy threads. A no-op everywhere else.
+import dispatcharr.gevent_patch  # noqa: F401
+
 from django.core.wsgi import get_wsgi_application
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'dispatcharr.settings')

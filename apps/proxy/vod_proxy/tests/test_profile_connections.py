@@ -1438,11 +1438,11 @@ class TestCreateRaceBindsStoredProfile(TestCase):
         real_get = RedisBackedVODConnection._get_connection_state
         call_count = {"n": 0}
 
-        def get_state_once_none(self):
+        def get_state_once_none(self, **kwargs):
             call_count["n"] += 1
             if call_count["n"] == 1:
                 return None
-            return real_get(self)
+            return real_get(self, **kwargs)
 
         with patch.object(mgr, "find_matching_idle_session", return_value=None), \
              patch.object(mgr, "_check_and_reserve_profile_slot", side_effect=fake_reserve), \

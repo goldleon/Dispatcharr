@@ -431,15 +431,19 @@ class UserViewSet(viewsets.ModelViewSet):
         user = request.user
         if request.method == "PATCH":
             ALLOWED_FIELDS = {"custom_properties", "first_name", "last_name", "email", "password"}
-            disallowed = set(request.data.keys()) - ALLOWED_FIELDS
+            data = request.data.copy()
+            disallowed = set(data.keys()) - ALLOWED_FIELDS
 
             data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
             for key in disallowed:
                 data.pop(key, None)
 
+            serializer = UserSerializer(user, data=data, partial=True)
+            serializer.is_valid(raise_exception=True)
+
             # Strip admin-managed keys from custom_properties so users cannot
-            # set their own XC credentials, network rules, or catchup/VOD/DVR
-            # access via this endpoint.
+            # set their own XC credentials, network rules, catchup/VOD access,
+            # or turn off an admin Hide Mature Content filter via this endpoint.
             ADMIN_ONLY_PROPS = {
                 "xc_password",
                 "allowed_networks",
@@ -448,14 +452,13 @@ class UserViewSet(viewsets.ModelViewSet):
                 "vod_series_enabled",
                 "dvr_access",
                 "allowed_m3u_profile_ids",
+                "hide_adult_content",
             }
-            cp = data.get("custom_properties")
+            cp = serializer.validated_data.get("custom_properties")
             if isinstance(cp, dict):
                 for key in ADMIN_ONLY_PROPS:
                     cp.pop(key, None)
 
-            serializer = UserSerializer(user, data=data, partial=True)
-            serializer.is_valid(raise_exception=True)
             serializer.save()
             return Response(serializer.data)
         serializer = UserSerializer(user)

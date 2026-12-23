@@ -13,6 +13,12 @@ from apps.proxy.live_proxy.server import ProxyServer
 
 class StreamManagerShutdownTests(TestCase):
     def setUp(self):
+        # The stand-in buffer has no media index. Pin the setting rather than
+        # reading proxy settings, which another test may have left cached.
+        self.enterContext(patch(
+            'apps.proxy.live_proxy.input.manager.ConfigHelper.advanced_stream_analysis',
+            return_value=False,
+        ))
         self.redis = Mock()
         self.redis.get.return_value = b'test-worker'
         self.redis.hget.return_value = ChannelState.CONNECTING.encode()
@@ -62,18 +68,29 @@ class StreamManagerShutdownTests(TestCase):
         )
 
     def test_stop_cleans_up_without_writing_error_or_stopping_key(self):
-        # This fork runs buffer checks in one greenlet instead of a timer list.
-        greenlet = Mock(dead=False)
-        self.manager._buffer_check_greenlet = greenlet
+        timer = Mock()
+        self.manager._buffer_check_timers.append(timer)
         self.establish.return_value = True
         with patch.object(self.manager, '_process_stream_data', side_effect=self.manager.stop):
             self.manager.run()
 
         self.assertTrue(self.manager.stop_requested)
-        # run()'s finally and stop() both kill it; either is enough.
-        greenlet.kill.assert_called_with(block=False)
-        self.assertIsNone(self.manager._buffer_check_greenlet)
+        timer.cancel.assert_called_once_with()
+        self.assertEqual(self.manager._buffer_check_timers, [])
         self.assert_no_failure_published()
+
+    def test_stop_clears_depth_error_silence_for_the_channel(self):
+        """A restarted channel must be able to warn about a depth failure again."""
+        from apps.proxy.live_proxy import init_buffer
+
+        channel_id = self.manager.channel_id
+        init_buffer._depth_error_logged.update({channel_id, 'other-channel'})
+        self.addCleanup(init_buffer.clear_depth_error_log)
+
+        self.manager.stop()
+
+        self.assertNotIn(channel_id, init_buffer._depth_error_logged)
+        self.assertIn('other-channel', init_buffer._depth_error_logged)
 
     def test_server_shutdown_signal_does_not_publish_failure(self):
         # stop_channel signals before scanning Redis, then joins/stops locally.

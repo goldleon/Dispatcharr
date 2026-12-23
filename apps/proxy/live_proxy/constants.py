@@ -3,6 +3,9 @@ Constants used throughout the TS Proxy application.
 Centralizing constants makes it easier to maintain and modify them.
 """
 
+# Re-exported: live proxy modules import the packet size from here.
+from apps.proxy.ts_psi import TS_PACKET_SIZE  # noqa: F401
+
 # Redis related constants
 REDIS_KEY_PREFIX = "live"
 REDIS_TTL_DEFAULT = 3600  # 1 hour
@@ -73,6 +76,12 @@ class ChannelMetadataField:
     STATE_CHANGED_AT = "state_changed_at"
     INIT_TIME = "init_time"
     CONNECTION_READY_TIME = "connection_ready_time"
+    # Wall clock when advanced stream analysis init first reached Stream Ready Minimum
+    # Buffer. Shared across workers so a non-owner promote can finish the wait.
+    INIT_MIN_BUFFER_REACHED_AT = "init_min_buffer_reached_at"
+    # Frozen when the owner StreamManager starts so non-owner promote uses the
+    # same init gate even if the global setting flips mid-channel.
+    ADVANCED_STREAM_ANALYSIS = "advanced_stream_analysis"
 
     # Buffer and data tracking
     BUFFER_CHUNKS = "buffer_chunks"
@@ -89,6 +98,8 @@ class ChannelMetadataField:
     FFMPEG_OUTPUT_BITRATE = "ffmpeg_output_bitrate"
     FFMPEG_BITRATE = "ffmpeg_bitrate"
     FFMPEG_STATS_UPDATED = "ffmpeg_stats_updated"
+    # Advanced stream analysis: seconds of New Client Buffer runway still left.
+    CUSHION_REMAINING = "cushion_remaining"
 
     # Video stream info
     VIDEO_CODEC = "video_codec"
@@ -105,6 +116,8 @@ class ChannelMetadataField:
     SAMPLE_RATE = "sample_rate"
     AUDIO_CHANNELS = "audio_channels"
     AUDIO_BITRATE = "audio_bitrate"
+    AUDIO_LANGUAGE = "audio_language"
+    AUDIO_STREAMS = "audio_streams"
 
     # Stream format info
     STREAM_TYPE = "stream_type"
@@ -123,8 +136,6 @@ class ChannelMetadataField:
     CHUNKS_SENT = "chunks_sent"
     STATS_UPDATED_AT = "stats_updated_at"
 
-# TS packet constants
-TS_PACKET_SIZE = 188
 TS_SYNC_BYTE = 0x47
 NULL_PID_HIGH = 0x1F
 NULL_PID_LOW = 0xFF

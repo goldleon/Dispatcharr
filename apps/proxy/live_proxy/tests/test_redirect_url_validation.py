@@ -6,6 +6,39 @@ from django.http import HttpResponseRedirect
 from django.test import RequestFactory, SimpleTestCase
 
 from apps.channels.models import Channel
+from apps.proxy.live_proxy.url_utils import validate_stream_url
+from core.utils import ACCEPT_HLS, ACCEPT_MPEGTS
+
+
+class ValidateStreamUrlTests(SimpleTestCase):
+    def test_expands_random_user_agent(self):
+        with patch('apps.proxy.live_proxy.utils.secrets.token_hex', return_value='0123456789abcdef'), \
+             patch('apps.proxy.live_proxy.url_utils.RedisClient.get_client', return_value=None), \
+             patch('apps.proxy.live_proxy.url_utils.requests.Session') as session:
+            session.return_value.head.return_value.status_code = 200
+            validate_stream_url('http://example.com/stream', 'Player/{rand}')
+        session.return_value.headers.update.assert_called_once()
+        sent = session.return_value.headers.update.call_args.args[0]
+        # The fork merges these into its browser-like privacy headers.
+        self.assertEqual(sent['User-Agent'], 'Player/0123456789abcdef')
+        self.assertEqual(sent['Accept'], ACCEPT_MPEGTS)
+        self.assertEqual(sent['Connection'], 'close')
+
+    def test_accept_matches_url_shape(self):
+        cases = [
+            ('http://example.com/live/1.ts', ACCEPT_MPEGTS),
+            ('http://example.com/live/1', ACCEPT_MPEGTS),
+            ('http://example.com/live/index.m3u8', ACCEPT_HLS),
+            ('http://example.com/live/index.m3u8?token=abc', ACCEPT_HLS),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url), \
+                 patch('apps.proxy.live_proxy.url_utils.RedisClient.get_client', return_value=None), \
+                 patch('apps.proxy.live_proxy.url_utils.requests.Session') as session:
+                session.return_value.head.return_value.status_code = 200
+                validate_stream_url(url, 'Player/1.0')
+                sent = session.return_value.headers.update.call_args.args[0]
+                self.assertEqual(sent['Accept'], expected)
 
 
 class StreamTsRedirectValidationTests(SimpleTestCase):

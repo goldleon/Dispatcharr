@@ -22,7 +22,7 @@ import sys
 import os
 from collections import OrderedDict
 from apps.proxy.config import HLSConfig as Config
-from core.utils import build_upstream_headers
+from core.utils import ACCEPT_HLS, build_upstream_headers
 
 # Global state management was moved to instance level to support multi-channel isolation.
 # manifest_buffer, segment_buffers, and buffer_lock are now handled within StreamBuffer/StreamManager.
@@ -366,6 +366,7 @@ class StreamFetcher:
         
         # Configure session headers using privacy utility
         headers = build_upstream_headers(user_agent=manager.user_agent)
+        headers['Accept'] = ACCEPT_HLS
         headers['Connection'] = 'keep-alive'
         self.session.headers.update(headers)
         
