@@ -31,6 +31,7 @@ def _make_manager(**overrides):
     sm.channel_id = "test-channel"
     sm.channel_name = "Test Channel"
     sm.url = "http://example.com/stream.ts"
+    sm.user_agent = "VLC/3.0.21 LibVLC/3.0.21"
     sm.running = True
     sm.connected = True
     sm.stop_requested = False

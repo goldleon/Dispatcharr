@@ -355,6 +355,7 @@ class StreamSwitchEventAttributionTests(SimpleTestCase):
         mock_update.assert_called_once_with(
             "http://next", 200, 7, reason="buffering_timeout",
             previous_stream_name="Feed A", previous_provider_name="Provider",
+            user_agent="ua",
         )
         metadata = sm.buffer.redis_client.hashes[RedisKeys.channel_metadata(CHANNEL_ID)]
         self.assertEqual(metadata[ChannelMetadataField.STREAM_SWITCH_REASON], "buffering_timeout")
