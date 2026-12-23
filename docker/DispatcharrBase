@@ -89,6 +89,10 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     && ./autogen.sh && ./configure && make -j"$(nproc)" \
     && strip comskip \
     && install -m 0755 comskip /usr/local/bin/comskip \
+    && dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'libavformat[0-9]*' \
+        'libavcodec[0-9]*' 'libavutil[0-9]*' 'libswscale[0-9]*' \
+        | awk '$1 == "ii" { print $2 }' > /opt/comskip-av-libs \
+    && test -s /opt/comskip-av-libs \
     && rm -rf /tmp/comskip \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
@@ -99,9 +103,9 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 # ==============================================================================
 ARG FFMPEG_IMAGE=ghcr.io/dispatcharr/ffmpeg:latest
 FROM ${FFMPEG_IMAGE} AS final
-# Distro libav runtime SONAMEs for comskip. The defaults are Ubuntu 26.04's;
-# override when FFMPEG_IMAGE is on another release (noble: 60/60/58/7).
-ARG COMSKIP_AV_LIBS="libavformat62 libavcodec62 libavutil60 libswscale9"
+# Distro libav runtime packages for comskip. Empty means the ones the builder
+# linked comskip against, so any Ubuntu-based FFMPEG_IMAGE works.
+ARG COMSKIP_AV_LIBS=""
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV UV_PROJECT_ENVIRONMENT=/dispatcharrpy
@@ -114,9 +118,10 @@ ENV UV_LINK_MODE=copy
 # python3.13 + libpython3.13 back the copied venv; libpcre2-8-0 backs uWSGI;
 # libopenblas0 backs the legacy NumPy wheel; libargtable2-0 and distro libav*
 # are for comskip. jq is for custom stream-profile / plugin scripts that parse
-# ffprobe JSON. SONAMEs are Ubuntu 26.04 (resolute).
+# ffprobe JSON. The libav* SONAMEs come from the builder stage.
 # ca-certificates/gnupg2/curl/wget and software-properties-common
 # are kept for TLS and the AIO runtime apt step.
+COPY --from=builder /opt/comskip-av-libs /opt/comskip-av-libs
 RUN apt-get update && apt-get install --no-install-recommends -y \
     ca-certificates software-properties-common gnupg2 curl wget \
     && add-apt-repository ppa:deadsnakes/ppa \
@@ -125,7 +130,7 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     python3.13 python3.13-venv libpython3.13 \
     libpcre2-8-0 libopenblas0 procps pciutils jq \
     nginx libargtable2-0 \
-    ${COMSKIP_AV_LIBS} \
+    ${COMSKIP_AV_LIBS:-$(cat /opt/comskip-av-libs)} \
     vlc-bin vlc-plugin-base \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
