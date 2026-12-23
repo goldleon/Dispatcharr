@@ -99,6 +99,9 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 # ==============================================================================
 ARG FFMPEG_IMAGE=ghcr.io/dispatcharr/ffmpeg:latest
 FROM ${FFMPEG_IMAGE} AS final
+# Distro libav runtime SONAMEs for comskip. The defaults are Ubuntu 26.04's;
+# override when FFMPEG_IMAGE is on another release (noble: 60/60/58/7).
+ARG COMSKIP_AV_LIBS="libavformat62 libavcodec62 libavutil60 libswscale9"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV UV_PROJECT_ENVIRONMENT=/dispatcharrpy
@@ -122,7 +125,7 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     python3.13 python3.13-venv libpython3.13 \
     libpcre2-8-0 libopenblas0 procps pciutils jq \
     nginx libargtable2-0 \
-    libavformat62 libavcodec62 libavutil60 libswscale9 \
+    ${COMSKIP_AV_LIBS} \
     vlc-bin vlc-plugin-base \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
