@@ -1,33 +1,38 @@
-from django.db.models.signals import pre_delete, post_save, post_delete
-from django.dispatch import receiver
-from django.apps import apps
-import logging
+"""Signal handlers for the proxy app, connected from ``ProxyConfig.ready()``.
+
+There is deliberately no ``pre_delete`` handler here. An earlier one listened to
+every model's deletes and stopped every running channel. It only stayed harmless
+because nothing imported this module; once connected, deleting anything (a logo,
+an EPG source, a user) would have cut all live streams. Deleting a
+channel stops its own streams explicitly in the channels API before the row is
+removed.
+"""
+from django.db.models.signals import post_delete, post_save
+
 from apps.proxy.live_proxy.cache import clear_proxy_caches
 
-logger = logging.getLogger(__name__)
 
-@receiver(pre_delete)
-def cleanup_proxy_servers(sender, **kwargs):
-    """Clean up proxy servers when Django shuts down"""
-    try:
-        proxy_app = apps.get_app_config('proxy')
-        hls_proxy = getattr(proxy_app, 'hls_proxy', None)
-        if hls_proxy is not None:
-            for channel_id in list(hls_proxy.stream_managers.keys()):
-                hls_proxy.stop_channel(channel_id)
-        live_proxy = getattr(proxy_app, 'live_proxy', None)
-        if live_proxy is not None:
-            for channel_id in list(live_proxy.stream_managers.keys()):
-                live_proxy.stop_channel(channel_id)
-        logger.info("Proxy servers cleaned up successfully")
-    except Exception as e:
-        logger.error(f"Error during proxy server cleanup: {e}")
+# Saves that touch only these fields change nothing the caches hold. Stream
+# workers write probe stats on every stream start, so skip those.
+_STATS_ONLY_FIELDS = frozenset({"stream_stats", "stream_stats_updated_at"})
 
 
-@receiver([post_save, post_delete])
-def invalidate_proxy_cache_on_model_change(sender, **kwargs):
-    """Invalidate process-local LRU caches when models affecting proxy stream config change."""
-    sender_name = getattr(sender, '__name__', '')
-    if sender_name in ('Channel', 'Stream', 'StreamProfile', 'UserAgent'):
-        clear_proxy_caches()
+def invalidate_proxy_cache_on_model_change(sender, update_fields=None, **kwargs):
+    """Clear this process's live proxy lookup caches after a relevant change."""
+    if update_fields and set(update_fields) <= _STATS_ONLY_FIELDS:
+        return
+    clear_proxy_caches()
 
+
+def connect_signals():
+    """Clear the proxy caches only when a model they read from changes."""
+    from apps.channels.models import Channel, Stream
+    from core.models import StreamProfile, UserAgent
+
+    for model in (Channel, Stream, StreamProfile, UserAgent):
+        for signal, name in ((post_save, "post_save"), (post_delete, "post_delete")):
+            signal.connect(
+                invalidate_proxy_cache_on_model_change,
+                sender=model,
+                dispatch_uid=f"proxy_cache_{name}_{model.__name__}",
+            )
