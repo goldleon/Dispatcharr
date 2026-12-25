@@ -11,6 +11,7 @@ from django.shortcuts import get_object_or_404
 from django.db import connection, close_old_connections
 from urllib3.exceptions import ReadTimeoutError
 from apps.proxy.config import TSConfig as Config
+from apps.proxy.ts_psi import find_ts_sync
 from apps.channels.models import Channel, Stream
 from apps.m3u.models import M3UAccount, M3UAccountProfile
 from core.models import UserAgent, CoreSettings
@@ -213,58 +214,16 @@ class StreamManager:
 
         logger.info(f"Initialized stream manager for channel {buffer.channel_id}")
 
-        # Build custom upstream headers
-        self.upstream_headers = {"User-Agent": user_agent}
-
-        # Cache channel name and SSL verify setting to avoid repeated DB queries in hot paths
-        from apps.proxy.live_proxy.cache import (
-            get_channel_name, get_channel_ssl_verify, get_stream_profile_data,
-            get_user_agent_data, get_stream_extra_data
-        )
+        from apps.proxy.live_proxy.cache import get_channel_name
 
         self.channel_name = channel_name or get_channel_name(channel_id)
         self.ssl_verify = True  # Default
 
-        try:
-            profile_data = get_stream_profile_data(channel_id)
-            if profile_data:
-                self.ssl_verify = profile_data.get('ssl_verify', True)
-                
-                # Apply UserAgent bundle
-                ua_id = profile_data.get('user_agent_id')
-                if ua_id:
-                    ua_data = get_user_agent_data(ua_id)
-                    if ua_data:
-                        if ua_data.get('headers'):
-                            self.upstream_headers.update(ua_data['headers'])
-                        else:
-                            self.upstream_headers["User-Agent"] = ua_data['user_agent']
-
-            # Stream specific headers
-            if stream_id:
-                stream_extra = get_stream_extra_data(stream_id)
-                if stream_extra:
-                    if stream_extra.get('http_referrer'):
-                        self.upstream_headers['Referer'] = stream_extra['http_referrer']
-                        # Default Origin to Referer base if not explicitly set
-                        if not stream_extra.get('http_origin'):
-                            from urllib.parse import urlparse
-                            p = urlparse(stream_extra['http_referrer'])
-                            self.upstream_headers['Origin'] = f"{p.scheme}://{p.netloc}"
-
-                    if stream_extra.get('http_origin'):
-                        self.upstream_headers['Origin'] = stream_extra['http_origin']
-
-                    if stream_extra.get('custom_headers'):
-                        self.upstream_headers.update(stream_extra['custom_headers'])
-
-        except Exception as e:
-            logger.warning(f"Could not fully populate stream settings for {channel_id} from cache: {e}")
-            if not self.channel_name:
-                self.channel_name = str(channel_id)
-
-        # Always strip client-identifying headers last
-        self.upstream_headers = build_upstream_headers(self.upstream_headers)
+        # Build upstream headers (User-Agent, profile bundle, stream Referer/
+        # Origin/custom headers). Rebuilt on every stream switch so a new
+        # stream never inherits the previous stream's provider headers.
+        if not self._rebuild_upstream_headers(stream_id, user_agent) and not self.channel_name:
+            self.channel_name = str(channel_id)
         self.transcode_process_active = False
 
         # Track stream command for efficient log parser routing
@@ -302,6 +261,64 @@ class StreamManager:
         self._last_bitrate_db_save_time = 0
         self._bitrate_db_save_interval = 30  # seconds between DB writes
         self._bitrate_warmup_samples = 10   # discard first N samples while EMA stabilizes (~5s)
+
+    def _rebuild_upstream_headers(self, stream_id, user_agent):
+        """Build self.upstream_headers for the given stream and User-Agent.
+
+        Order: account User-Agent, then the stream profile's User-Agent bundle,
+        then the stream's own Referer/Origin/custom headers, and finally the
+        client-identifying header strip. Lookups are process-local LRU caches,
+        so calling this on a switch costs no DB query once warm.
+
+        Returns False when the settings could not be fully read from the cache.
+        """
+        from apps.proxy.live_proxy.cache import (
+            get_stream_profile_data, get_user_agent_data, get_stream_extra_data
+        )
+
+        headers = {"User-Agent": user_agent or self.user_agent}
+        complete = True
+
+        try:
+            profile_data = get_stream_profile_data(self.channel_id)
+            if profile_data:
+                self.ssl_verify = profile_data.get('ssl_verify', True)
+
+                # Apply UserAgent bundle
+                ua_id = profile_data.get('user_agent_id')
+                if ua_id:
+                    ua_data = get_user_agent_data(ua_id)
+                    if ua_data:
+                        if ua_data.get('headers'):
+                            headers.update(ua_data['headers'])
+                        else:
+                            headers["User-Agent"] = ua_data['user_agent']
+
+            # Stream specific headers
+            if stream_id:
+                stream_extra = get_stream_extra_data(stream_id)
+                if stream_extra:
+                    if stream_extra.get('http_referrer'):
+                        headers['Referer'] = stream_extra['http_referrer']
+                        # Default Origin to Referer base if not explicitly set
+                        if not stream_extra.get('http_origin'):
+                            from urllib.parse import urlparse
+                            p = urlparse(stream_extra['http_referrer'])
+                            headers['Origin'] = f"{p.scheme}://{p.netloc}"
+
+                    if stream_extra.get('http_origin'):
+                        headers['Origin'] = stream_extra['http_origin']
+
+                    if stream_extra.get('custom_headers'):
+                        headers.update(stream_extra['custom_headers'])
+
+        except Exception as e:
+            logger.warning(f"Could not fully populate stream settings for {self.channel_id} from cache: {e}")
+            complete = False
+
+        # Always strip client-identifying headers last
+        self.upstream_headers = build_upstream_headers(headers)
+        return complete
 
     def _create_session(self):
         """Create and configure requests session with optimal settings"""
@@ -1608,14 +1625,19 @@ class StreamManager:
         after_gap = last is not None and (wall - last) >= CLUSTER_GAP_SECONDS
         armed_before = tracker.is_armed
         released_clock = False
+        # The buffer frames packets from the first byte received. A source that
+        # starts mid-packet or sends a text preamble stays off the real packet
+        # boundary, where payload bytes parse as clocks that never repeat.
+        skew = max(0, find_ts_sync(packet_data))
+        clock_data = packet_data[skew:] if skew else packet_data
         pid = tracker.locked_pid
         media_offset = None
         if pid is None:
-            media, kind, pid = sample_media_clock(packet_data)
+            media, kind, pid = sample_media_clock(clock_data)
         else:
             kind = tracker.locked_kind
             media, media_offset = last_clock_on_pid_with_offset(
-                packet_data, pid, kind
+                clock_data, pid, kind
             )
             # After a PTS jump the old PID may be gone. Relock onto whatever
             # clock this batch actually carries instead of sampling nothing
@@ -1623,7 +1645,7 @@ class StreamManager:
             if media is None and tracker.clock_loose:
                 former = pid
                 alt_media, alt_kind, alt_pid = sample_media_clock_for_relock(
-                    packet_data, former_pid=former
+                    clock_data, former_pid=former
                 )
                 if alt_media is not None:
                     if alt_pid != former or alt_kind != kind:
@@ -1654,6 +1676,8 @@ class StreamManager:
         # Hand this sample to the chunk buffer as the clock for the chunk it
         # lands in. It is already the locked clock, and already parsed.
         if self.buffer is not None:
+            if media_offset is not None:
+                media_offset += skew
             self.buffer.note_media_clock(
                 media,
                 append_len=len(packet_data),
@@ -2478,7 +2502,8 @@ class StreamManager:
                 logger.debug(f"Error flushing final bitrate to DB for channel {self.channel_id}: {e}")
 
     def update_url(self, new_url, stream_id=None, m3u_profile_id=None, reason=None,
-                   previous_stream_name=None, previous_provider_name=None):
+                   previous_stream_name=None, previous_provider_name=None,
+                   user_agent=None):
         """Update stream URL and reconnect with proper cleanup for both HTTP and transcode sessions.
 
         reason (buffering_timeout, max_retries_exceeded, health_monitor or manual;
@@ -2487,6 +2512,11 @@ class StreamManager:
         previous_provider_name describe the stream being left; failover passes
         them from the alternate-stream lookup, while manual switches fall back
         to the stream_name still held in the channel metadata hash.
+
+        user_agent is the new stream's M3U account User-Agent. When given it
+        replaces the current one, and the upstream headers are rebuilt for the
+        new stream either way, so no Referer, Origin or custom header of the
+        previous stream is sent to the new provider.
         """
         if new_url == self.url:
             logger.info(f"URL unchanged: {new_url}")
@@ -2570,6 +2600,11 @@ class StreamManager:
                 # New stream gets its own buffering_timeout channel_error chance
                 if stream_id != previous_stream_id:
                     self.buffering_timeout_error_stream_id = self._NO_BUFFERING_TIMEOUT_ERROR
+
+            # Rebuild the headers for the new stream's account and stream
+            if user_agent:
+                self.user_agent = user_agent
+            self._rebuild_upstream_headers(self.current_stream_id, self.user_agent)
 
             # Reset retry counter to allow immediate reconnect
             self._clear_connection_failure_history()
@@ -3459,6 +3494,7 @@ class StreamManager:
                     new_url, stream_id, profile_id, reason=reason,
                     previous_stream_name=previous_stream_info.get('stream_name'),
                     previous_provider_name=previous_stream_info.get('provider_name'),
+                    user_agent=new_user_agent,
                 )
                 if not switch_result:
                     logger.error(f"Failed to update URL for stream ID {stream_id} for channel {self.channel_id}")
