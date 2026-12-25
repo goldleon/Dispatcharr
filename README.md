@@ -135,7 +135,7 @@ docker run -d \
 
 First-time web setup is limited to local/private networks by default. If you are installing on a VPS or otherwise reaching the UI from a public IP, either create the admin with `docker exec <container> python manage.py createsuperuser`, or set `DISPATCHARR_SETUP_ALLOWED_IP` to your client IP (see comments in the compose files). The setup page also shows the IP Dispatcharr sees.
 
-Behind a reverse proxy, set `DISPATCHARR_TRUSTED_PROXIES` to your proxy's IP or CIDR so Network Access, Stats, and rate limits see real client IPs (defaults trust private/loopback peers; use `none` to ignore forwarded headers).
+Behind a reverse proxy, set `DISPATCHARR_TRUSTED_PROXIES` to your proxy's IP or CIDR so Network Access, Stats, and rate limits see real client IPs (defaults trust private/loopback peers; use `none` to ignore forwarded headers). While it is unset, any LAN client can claim another IP in those headers, so the login and failed-auth rate limits also cap each private peer at 10 times the per-IP budget across all the IPs it claims; setting the variable turns that cap off for the listed proxies.
 
 The optional Reverse Proxy Auth setting (Settings → Reverse Proxy Auth) signs users in from an identity header asserted by an authenticating proxy such as Cloudflare Access, oauth2-proxy, or Authelia. It only honors proxies listed in an explicitly set `DISPATCHARR_TRUSTED_PROXIES`: the private/loopback default is not trusted for sign-in, so while that variable is unset the setting signs nobody in.
 

@@ -115,6 +115,31 @@ def request_from_trusted_proxy(request):
     return _ip_in_trusted(peer)
 
 
+def implicit_proxy_peer(request):
+    """REMOTE_ADDR when the client IP came from headers under the default trust.
+
+    With DISPATCHARR_TRUSTED_PROXIES unset, every private/loopback peer is
+    treated as a proxy, so get_client_ip reads X-Forwarded-For / X-Real-IP
+    from any LAN host (or from every client, when Docker or a NAS hides the
+    real source address behind a private gateway IP). Those headers are then
+    whatever the client sent. This returns the connecting peer in that case,
+    so callers such as the rate limits can bound what one peer can claim.
+
+    Returns None when the variable is set (the admin vouched for the listed
+    proxies), when the peer is not trusted, or when the resolved client is
+    the peer itself.
+    """
+    if TRUSTED_PROXIES_ENV in os.environ:
+        return None
+    peer = _normalize_ip(request.META.get("REMOTE_ADDR") or "")
+    if peer is None or not _ip_in_trusted(peer):
+        return None
+    peer_str = str(peer)
+    if get_client_ip(request) == peer_str:
+        return None
+    return peer_str
+
+
 def get_client_ip(request):
     """Return the client IP for ACLs and logging.
 

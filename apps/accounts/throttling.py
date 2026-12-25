@@ -4,24 +4,22 @@ import logging
 import math
 
 from django.http import HttpResponse
-from rest_framework.throttling import AnonRateThrottle
+from rest_framework.throttling import AnonRateThrottle, SimpleRateThrottle
 
-from dispatcharr.utils import get_client_ip
+from dispatcharr.utils import get_client_ip, implicit_proxy_peer
 
 logger = logging.getLogger(__name__)
 
 
-class ClientIPRateThrottle(AnonRateThrottle):
-    """Per-IP throttle using trusted-proxy-aware ``get_client_ip``.
+# A peer trusted only by the private-network default may claim many client
+# IPs in forwarded headers (see implicit_proxy_peer). Each claimed IP keeps its
+# own budget, but all of them together share one per-peer budget this many
+# times larger, so rotating the header buys at most this many budgets.
+PEER_BUDGET_MULTIPLIER = 10
 
-    DRF's default ``get_ident`` trusts a raw, client-suppliable
-    ``X-Forwarded-For`` verbatim (nginx appends rather than replaces it), so
-    a caller varying that header on every request would otherwise mint a
-    fresh throttle bucket each time and never get rate limited.
-    """
 
-    def get_ident(self, request):
-        return get_client_ip(request) or super().get_ident(request)
+class _HistoryMixin:
+    """Fail-only bookkeeping shared by the per-IP and per-peer throttles."""
 
     def _load_history(self, request):
         """Prune and return the cache history, or None when not applicable."""
@@ -53,6 +51,94 @@ class ClientIPRateThrottle(AnonRateThrottle):
         self.cache.set(self.key, history, self.duration)
         self.history = history
         return (not was_limited) and len(history) >= self.num_requests
+
+
+class _PeerBudgetThrottle(_HistoryMixin, SimpleRateThrottle):
+    """Budget shared by every client IP one implicitly trusted peer claims."""
+
+    def __init__(self, parent, peer):
+        # SimpleRateThrottle.__init__ would look the rate up by scope; this
+        # budget is derived from the parent's instead.
+        self.scope = f"{parent.scope}_peer"
+        self.rate = parent.rate
+        self.num_requests = parent.num_requests * PEER_BUDGET_MULTIPLIER
+        self.duration = parent.duration
+        self.peer = peer
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.peer}
+
+
+class ClientIPRateThrottle(_HistoryMixin, AnonRateThrottle):
+    """Per-IP throttle using trusted-proxy-aware ``get_client_ip``.
+
+    DRF's default ``get_ident`` trusts a raw, client-suppliable
+    ``X-Forwarded-For`` verbatim (nginx appends rather than replaces it), so
+    a caller varying that header on every request would otherwise mint a
+    fresh throttle bucket each time and never get rate limited.
+
+    ``get_client_ip`` still reads those headers from any private peer while
+    ``DISPATCHARR_TRUSTED_PROXIES`` is unset, so a LAN client (or any client,
+    when Docker hides source addresses) can claim a new IP per request. For
+    such a peer a second, larger budget keyed on the peer itself also applies
+    (``PEER_BUDGET_MULTIPLIER``). A real reverse proxy fills it only when
+    that many distinct clients fail at once; setting the variable to the
+    proxy's address turns the per-peer budget off.
+    """
+
+    _denied_by = None
+
+    def get_ident(self, request):
+        return get_client_ip(request) or super().get_ident(request)
+
+    def _peer_budget(self, request):
+        if self.rate is None:
+            return None
+        peer = implicit_proxy_peer(request)
+        if peer is None:
+            return None
+        return _PeerBudgetThrottle(self, peer)
+
+    def allow_request(self, request, view):
+        self._denied_by = None
+        if not super().allow_request(request, view):
+            return False
+        if self.key is None:
+            # Not throttled at all (no rate, or an authenticated user).
+            return True
+        peer_budget = self._peer_budget(request)
+        if peer_budget is None or peer_budget.allow_request(request, view):
+            return True
+        self._denied_by = peer_budget
+        return False
+
+    def wait(self):
+        if self._denied_by is not None:
+            return self._denied_by.wait()
+        return super().wait()
+
+    def is_limited(self, request):
+        """Whether *request* is over the rate without consuming a slot."""
+        self._denied_by = None
+        if super().is_limited(request):
+            return True
+        if self.key is None:
+            return False
+        peer_budget = self._peer_budget(request)
+        if peer_budget is not None and peer_budget.is_limited(request):
+            self._denied_by = peer_budget
+            return True
+        return False
+
+    def record_failure(self, request):
+        """Record one failed attempt. Return True if this call crossed a limit."""
+        crossed = super().record_failure(request)
+        if self.key is None:
+            return crossed
+        peer_budget = self._peer_budget(request)
+        if peer_budget is not None and peer_budget.record_failure(request):
+            crossed = True
+        return crossed
 
 
 class LoginRateThrottle(ClientIPRateThrottle):
@@ -139,16 +225,25 @@ def emit_login_rate_limit_lockout(request, username=None, wait=None, throttle=No
     try:
         if throttle is None:
             throttle = LoginRateThrottle()
+            # Only to learn whether the per-peer budget is what denied it.
+            throttle.is_limited(request)
         if wait is None and getattr(throttle, "history", None) is not None:
             wait = throttle.wait()
         timeout = _lockout_flag_timeout(wait, throttle.duration)
-        emit_key = f"login_rate_limit_lockout_emitted:{throttle.get_ident(request)}"
+        # When the per-peer budget denied it, the forwarded client IP is
+        # whatever the peer claimed, so record (and dedupe on) the peer.
+        denied_by = getattr(throttle, "_denied_by", None)
+        ident = denied_by.peer if denied_by is not None else throttle.get_ident(request)
+        emit_key = f"login_rate_limit_lockout_emitted:{ident}"
         if not cache.add(emit_key, True, timeout=timeout):
             return
 
         if not username:
             username = _login_username_from_request(request)
-        client_ip = get_client_ip(request) or "unknown"
+        if denied_by is not None:
+            client_ip = denied_by.peer
+        else:
+            client_ip = get_client_ip(request) or "unknown"
         user_agent = request.META.get("HTTP_USER_AGENT", "unknown")
         log_system_event(
             event_type="login_failed",
