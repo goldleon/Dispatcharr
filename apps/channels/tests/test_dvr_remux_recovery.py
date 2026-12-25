@@ -1113,10 +1113,15 @@ class DvrCaptureChangeIntegrationTests(SimpleTestCase):
             self.assertEqual(len(regions), 1)
             sections = _plan_sections(str(root), regions, "test-plan")
             self.assertEqual([len(s.segments) for s in sections], [2, 2, 2])
-            self.assertEqual(
-                [s.shapes[0].codec for s in sections], ["ac3", "aac", "ac3"],
-            )
-            self.assertFalse(any(s.mixed for s in sections))
+            # The frames go AC-3, AAC, AC-3, whether each change falls between
+            # segments or inside one (a mixed section).
+            codecs = []
+            for s in sections:
+                for shape in (s.head[0], s.shapes[0]):
+                    if not codecs or codecs[-1] != shape.codec:
+                        codecs.append(shape.codec)
+            self.assertEqual(codecs, ["ac3", "aac", "ac3"])
+            self.assertLessEqual(sum(s.mixed for s in sections), 2)
             self.assertTrue(_plan_needs_repair(sections))
 
     def test_codec_change_under_a_frozen_label_is_recovered(self):
@@ -1286,9 +1291,10 @@ class DvrCaptureChangeIntegrationTests(SimpleTestCase):
     def test_a_real_capture_that_swaps_codecs_mid_stream_is_recovered(self):
         """FFmpeg keeps the first clip's program map, so later AAC is labeled AC-3.
 
-        Current FFmpeg cuts HLS on the discontinuity, so the change shows as
-        neighbouring sections rather than a mixed segment. Remux still rebuilds
-        the mislabeled stretch onto the first source's track.
+        Newer FFmpeg builds cut HLS on the discontinuity, so the change shows
+        as neighbouring sections. FFmpeg 9.0 (the fork's base image) does not,
+        so the segment holding each cut is a mixed section. Either way remux
+        rebuilds the mislabeled stretch onto the first source's track.
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "swap"
@@ -1300,10 +1306,15 @@ class DvrCaptureChangeIntegrationTests(SimpleTestCase):
             sections = _plan_sections(str(hls), regions, "test-swap")
             # The fixture really reproduces the failure: one label, changing frames.
             self.assertEqual(len({s.pmt.entries for s in sections}), 1)
-            self.assertEqual(
-                [s.shapes[0].codec for s in sections], ["ac3", "aac", "ac3"],
-            )
-            self.assertFalse(any(s.mixed for s in sections))
+            # The frames go AC-3, AAC, AC-3, whether each change falls between
+            # segments or inside one (a mixed section).
+            codecs = []
+            for s in sections:
+                for shape in (s.head[0], s.shapes[0]):
+                    if not codecs or codecs[-1] != shape.codec:
+                        codecs.append(shape.codec)
+            self.assertEqual(codecs, ["ac3", "aac", "ac3"])
+            self.assertLessEqual(sum(s.mixed for s in sections), 2)
             self.assertTrue(_plan_needs_repair(sections))
             out = root / "out.mkv"
             ok, _ = remux_hls_to_mkv(str(pl), str(out), "test-swap", 4242)
